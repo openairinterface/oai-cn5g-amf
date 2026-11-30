@@ -27,6 +27,7 @@ using namespace sctp;
 typedef struct pdu_session_info_s {
   bstring n2sm;
   bool is_n2sm_available;
+  bstring nas;  // PDU session's own NAS-PDU (TS 38.413 9.3.1.4)
 } pdu_session_info_t;
 
 class itti_msg_n2 : public itti_msg {
@@ -146,8 +147,8 @@ class itti_initial_context_setup_request : public itti_msg_n2 {
     oai::utils::utils::bdestroy_wrapper(&kgnb);
     oai::utils::utils::bdestroy_wrapper(&nas);
     for (auto& p : pdu_sessions) {
-      pdu_session_info_t item = {};
       oai::utils::utils::bdestroy_wrapper(&p.second.n2sm);
+      oai::utils::utils::bdestroy_wrapper(&p.second.nas);
     }
   }
 

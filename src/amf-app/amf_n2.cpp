@@ -1105,11 +1105,6 @@ void amf_n2::handle_itti_message(
   msg->setSecurityKey(
       (uint8_t*) bdata(itti_msg->kgnb), AUTH_VECTOR_LENGTH_OCTETS);
 
-  // Mobility Restriction List
-  oai::ngap::PlmnId plmn_id = {};
-  plmn_id.set(amf_cfg->guami.mcc, amf_cfg->guami.mnc);
-  msg->setMobilityRestrictionList(plmn_id);
-
   // IMEISV
   if (nc->imeisv.has_value()) {
     Logger::amf_n2().debug(
@@ -1120,7 +1115,7 @@ void amf_n2::handle_itti_message(
     Logger::amf_n2().debug("No IMEISV info available");
   }
 
-  msg->setNasPdu(itti_msg->nas);
+  if (blength(itti_msg->nas) > 0) msg->setNasPdu(itti_msg->nas);
 
   if (itti_msg->is_sr or !itti_msg->pdu_sessions.empty()) {
     // Set UE Radio Capability if available
@@ -1160,7 +1155,7 @@ void amf_n2::handle_itti_message(
             "S_NSSAI (SST, SD) %s, %s", item.sNssai.sst.c_str(),
             item.sNssai.sd.c_str());
 
-        // TODO: attach item.nasPdu here (TS 38.413 §8.2.1.2).
+        item.nasPdu = p.second.nas;  // owned by itti_msg
         if (p.second.is_n2sm_available) {
           if (blength(p.second.n2sm) != 0) {
             ngap_utils::bstring_2_octet_string(
