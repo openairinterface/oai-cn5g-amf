@@ -45,7 +45,7 @@ Based on document **3GPP TS 23.501 V16.14.0 §6.2.1**.
 | 2      | Termination of NAS (N1)                                             | :heavy_check_mark: | Communicate with UE via NAS message         |
 | 3      | NAS ciphering and integrity protection                              | :heavy_check_mark: |                                             |
 | 4      | Registration management                                             | :heavy_check_mark: |                                             |
-| 5      | Connection management                                               | :heavy_check_mark: |                                             |
+| 5      | Connection management                                               | :heavy_check_mark: | Paging: see note below                      |
 | 6      | Reachability management                                             | :x:                |                                             |
 | 7      | Mobility Management                                                 | :heavy_check_mark: | Support N2 Handover                         |
 | 8      | Lawful intercept (for AMF events and interface to LI System)        | :x:                |                                             |
@@ -64,3 +64,17 @@ Based on document **3GPP TS 23.501 V16.14.0 §6.2.1**.
 | 20     | Provisioning of external parameters                                 | :x:                |                                             |
 | 21     | Support non-3GPP access networks                                    | :x:                |                                             |
 
+**Note on ID 5**: CN-initiated paging of a CM-IDLE UE (TS 23.502 §4.2.3.3) is
+supported with the following limitations:
+
+- Paging is triggered only by an N1N2MessageTransfer that carries a PPI. The
+  PPI value is not encoded as NGAP Paging Priority, and a transfer without a PPI
+  for a CM-IDLE UE is not paged.
+- NGAP Paging is sent once, without retransmission, to the last-serving gNB
+  only (not to all NG-RAN nodes of the UE's TAI list / registration area), so a
+  UE that moved to another gNB while idle may not be reached.
+- If the PAGING cannot be sent on N2, or the UE does not answer, the transaction
+  ends only when the paging response window expires. The buffered N1/N2 payload
+  is then dropped and logged: the `N1N2TransferFailureNotification`
+  (TS 29.518 §5.2.2.3.2) is not sent yet, so after the 202
+  `ATTEMPTING_TO_REACH_UE` response the requesting NF relies on its own timer.
