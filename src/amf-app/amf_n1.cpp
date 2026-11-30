@@ -323,11 +323,13 @@ void amf_n1::handle_itti_message(itti_downlink_nas_transfer& itti_msg) {
 
         auto csr = std::make_shared<itti_initial_context_setup_request>(
             TASK_AMF_N1, TASK_AMF_N2);
-        csr->ran_ue_ngap_id     = ran_ue_ngap_id;
-        csr->amf_ue_ngap_id     = amf_ue_ngap_id;
-        csr->kgnb               = blk2bstr(kgnb, AUTH_VECTOR_LENGTH_OCTETS);
-        csr->nas                = bstrcpy(protected_nas);
+        csr->ran_ue_ngap_id = ran_ue_ngap_id;
+        csr->amf_ue_ngap_id = amf_ue_ngap_id;
+        csr->kgnb           = blk2bstr(kgnb, AUTH_VECTOR_LENGTH_OCTETS);
+        // The PDU Session Establishment Accept belongs to its PDU session
+        // item, not to the top-level NAS-PDU (TS 38.413 8.3.1.2)
         pdu_session_info_t item = {};
+        item.nas                = bstrcpy(protected_nas);
         item.n2sm               = bstrcpy(itti_msg.n2sm);
         item.is_n2sm_available  = true;
         csr->pdu_sessions.insert(std::pair<uint8_t, pdu_session_info_t>(
