@@ -311,6 +311,18 @@ bool ue_context::begin_paging_response(
 }
 
 //------------------------------------------------------------------------------
+bool ue_context::end_paging_response(uint32_t epoch) {
+  std::unique_lock lock(m_paging_);
+  if ((paging_.state != paging_state_e::kResponded) ||
+      (paging_.epoch != epoch)) {
+    return false;
+  }
+  paging_.state           = paging_state_e::kIdle;
+  paging_.window_timer_id = 0;
+  return true;
+}
+
+//------------------------------------------------------------------------------
 void ue_context::set_guti(const std::string& guti_in) {
   std::unique_lock lock(m_paging_);
   guti_ = guti_in;

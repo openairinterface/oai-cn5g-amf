@@ -1004,8 +1004,9 @@ void amf_n1::complete_paging_if_any(
   }
 
   // The transaction is over: kResponded -> kIdle, so the UE can be paged
-  // again.
-  (void) uc->clear_paging_state(0);
+  // again. Conditional on the epoch: a newer transaction may have been opened
+  // meanwhile and must not be cleared.
+  (void) uc->end_paging_response(epoch);
 }
 
 //------------------------------------------------------------------------------

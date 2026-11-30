@@ -179,9 +179,14 @@ class ue_context {
   //
   // The state is deliberately left at kResponded, not kIdle: the buffer is
   // being drained by the caller and the transaction is not over until it has
-  // been. The caller MUST finish with clear_paging_state(0).
+  // been. The caller MUST finish with end_paging_response(epoch_out).
   bool begin_paging_response(
       std::string& guti_key_out, uint32_t& epoch_out, timer_id_t& timer_out);
+
+  // kResponded -> kIdle, only if `epoch` is still the transaction in flight.
+  // A newer transaction opened meanwhile is left untouched. Returns false and
+  // mutates nothing otherwise.
+  bool end_paging_response(uint32_t epoch);
 
   // 5G-GUTI, guarded by m_paging_ because the 5G-GUTI is the join key of a
   // paging transaction
