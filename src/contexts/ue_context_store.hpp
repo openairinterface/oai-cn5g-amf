@@ -138,9 +138,12 @@ class ue_context_store {
   }
 
   // Insert/update the by-GUTI index (stores a weak reference to the owner).
-  // Erases the context's previously-bound GUTI (uc->guti) before setting the
-  // new key, so a GUTI realloc cannot leave a stale entry pointing at this
-  // context.
+  // Erases the context's previously-bound GUTI (uc->guti) if it differs from
+  // the new key. NOTE: amf_n1::set_guti_2_nas_context() updates uc->guti
+  // BEFORE calling this, so on a GUTI reallocation the old key is NOT erased
+  // and stays an alias of this context (needed by paging, see there). Nothing
+  // cleans it up: remove() only erases the current GUTI, and the expired weak
+  // reference is only erased by a later find_by_guti() of the old GUTI.
   void bind_guti(
       const std::string& guti, const std::shared_ptr<ue_context>& uc) {
     std::unique_lock lock(m_);
