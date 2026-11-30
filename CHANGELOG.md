@@ -2,6 +2,12 @@
 
 # RELEASE NOTES:
 
+## Pre-release
+
+* Fixes
+  - Decode the PDU Session Resource Modify Response of the gNB (RAN UE NGAP ID criticality, unknown optional IEs)
+  - Encode NAS IEs to their declared length (ENCODE_U8/U16/U32 macros)
+
 ## v2.2.1 -- April 2026
 
 * Build and CI fixes for RHEL 9 based environments
