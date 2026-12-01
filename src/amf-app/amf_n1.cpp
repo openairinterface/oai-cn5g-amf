@@ -2208,12 +2208,13 @@ bool amf_n1::registration_request_handle(
   nc->amf_ue_ngap_id  = amf_ue_ngap_id;
   nc->serving_network = snn;
 
-  // Update statistics
+  // Update statistics. Keep the current 5GMM state: the UE is not registered
+  // until the state machine moves it there (it also sends the event
+  // notification), so a UE that fails authentication must not show REGISTERED.
   if (uc) {
-    // Update 5GMM state
     ue_info_t ue_item;
     ue_item.cm_status       = CM_CONNECTED;
-    ue_item.register_status = _5GMM_REGISTERED;
+    ue_item.register_status = nc->_5gmm_state;
     ue_item.ranid           = ran_ue_ngap_id;
     ue_item.amfid           = amf_ue_ngap_id;
     ue_item.imsi            = nc->imsi;
@@ -2225,9 +2226,6 @@ bool amf_n1::registration_request_handle(
 
     stacs.update_ue_info(ue_item);
     stacs.display();
-
-    event_sub.ue_registration_state(
-        nc->supi, _5GMM_REGISTERED, ran_ue_ngap_id, amf_ue_ngap_id);
   }
 
   if (nc->security_ctx.has_value())
