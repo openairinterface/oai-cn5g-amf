@@ -1655,6 +1655,18 @@ void amf_n2::handle_itti_message(
       remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
       remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
       return;
+    } else if (nc->_5gmm_state == _5GMM_DEREGISTERED) {
+      // Not registered (e.g. Registration Reject sent): there is nothing to
+      // keep for an idle UE, drop the UE context and its statistics entry
+      Logger::amf_n2().debug(
+          "UE (amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+          ") is not registered, removing its UE context",
+          amf_ue_ngap_id);
+      stacs.remove_ue_info(nc);
+      remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
+      remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
+      amf_app_inst->remove_ue_context(amf_ue_ngap_id);
+      return;
     } else {
       amf_n1_inst->set_5gcm_state(nc, CM_IDLE);
       start_mobile_reachable_timer(nc, amf_ue_ngap_id);
