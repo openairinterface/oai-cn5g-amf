@@ -314,6 +314,13 @@ void N1N2MessageCollectionDocumentApiImpl::n1_n2_message_transfer(
       n1_n2_message_transfer_cause_e2str[N1_N2_TRANSFER_INITIATED];
   code = Pistache::Http::Code::Ok;
 
+  // Stored with the buffered payload and logged when it is dropped. The
+  // N1N2TransferFailureNotification itself is not sent yet.
+  if (n1N2MessageTransferReqData.n1n2FailureTxfNotifURIIsSet()) {
+    itti_msg->n1n2_failure_txf_notif_uri =
+        n1N2MessageTransferReqData.getN1n2FailureTxfNotifURI();
+  }
+
   // For Paging
   if (n1N2MessageTransferReqData.ppiIsSet()) {
     itti_msg->is_ppi_set = true;

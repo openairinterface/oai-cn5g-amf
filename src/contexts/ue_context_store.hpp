@@ -138,14 +138,20 @@ class ue_context_store {
   }
 
   // Insert/update the by-GUTI index (stores a weak reference to the owner).
-  // Erases the context's previously-bound GUTI (uc->guti) before setting the
-  // new key, so a GUTI realloc cannot leave a stale entry pointing at this
-  // context.
+  // Erases the context's previously-bound GUTI (uc->guti) if it differs from
+  // the new key. NOTE: amf_n1::set_guti_2_nas_context() updates uc->guti
+  // BEFORE calling this, so on a GUTI reallocation the old key is NOT erased
+  // and stays an alias of this context (needed by paging, see there). Nothing
+  // cleans it up: remove() only erases the current GUTI, and the expired weak
+  // reference is only erased by a later find_by_guti() of the old GUTI.
   void bind_guti(
       const std::string& guti, const std::shared_ptr<ue_context>& uc) {
     std::unique_lock lock(m_);
-    if (uc && !uc->guti.empty() && uc->guti != guti) {
-      erase_if_owned(by_guti_, uc->guti, uc.get());
+    if (uc) {
+      const std::string previous = uc->get_guti();
+      if (!previous.empty() && previous != guti) {
+        erase_if_owned(by_guti_, previous, uc.get());
+      }
     }
     by_guti_[guti] = uc;
   }
@@ -268,8 +274,9 @@ class ue_context_store {
       if (!uc->supi.empty()) {
         erase_if_owned(by_supi_, uc->supi, uc.get());
       }
-      if (!uc->guti.empty()) {
-        erase_if_owned(by_guti_, uc->guti, uc.get());
+      const std::string bound_guti = uc->get_guti();
+      if (!bound_guti.empty()) {
+        erase_if_owned(by_guti_, bound_guti, uc.get());
       }
       erase_if_owned(
           by_ran_gnb_, ran_gnb_key_t{uc->ran_ue_ngap_id, uc->gnb_id}, uc.get());
