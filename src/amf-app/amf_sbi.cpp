@@ -1953,7 +1953,13 @@ bool amf_sbi::send_http_request(
        oai::common::sbi::http_status_code::CREATED) &&
       (http_response.status_code !=
        oai::common::sbi::http_status_code::NO_CONTENT)) {
-    // ERROR
+    // ERROR: give a waiting caller the HTTP status code (for example 404, the
+    // SMF has no SM context). A later resolve of the same promise is ignored
+    if (promise_id != 0) {
+      nlohmann::json error_data                = {};
+      error_data[kSbiResponseHttpResponseCode] = http_response.status_code;
+      amf_app_inst->trigger_process_response(promise_id, error_data);
+    }
     if (http_response.body.size() < 1) {
       Logger::amf_sbi().error("There's no content in the response");
       return false;
