@@ -1347,6 +1347,7 @@ bool amf_n1::service_request_handle(
     auto psrsr = std::make_shared<itti_pdu_session_resource_setup_request>(
         TASK_AMF_N1, TASK_AMF_N2);
 
+    bool session_released = false;
     for (auto& pdu_session_id : pdu_session_to_be_activated) {
       std::shared_ptr<pdu_session_context> psc = {};
       if (!amf_app_inst->get_pdu_session_context(
@@ -1357,7 +1358,10 @@ bool amf_n1::service_request_handle(
 
       if (psc and
           (psc->up_cnx_state == up_cnx_state_e::UPCNX_STATE_DEACTIVATED)) {
-        amf_app_inst->trigger_pdu_session_up_activation(pdu_session_id, uc);
+        if (!activate_pdu_session_up_or_release(uc, pdu_session_id)) {
+          psc              = nullptr;
+          session_released = true;
+        }
       }
 
       pdu_session_info_t item = {};
@@ -1380,6 +1384,19 @@ bool amf_n1::service_request_handle(
           std::pair<uint8_t, pdu_session_info_t>(pdu_session_id, item));
     }
 
+    // Set PDU Session Reactivation Result
+    if (uplink_data_status_opt.has_value()) {
+      service_accept->SetPduSessionReactivationResult(
+          pdu_session_reactivation_result);
+    }
+    // Set PDU Session Status
+    if (session_released)
+      set_pdu_session_status_after_release(
+          uc, pdu_session_status_opt, pdu_session_status);
+    if (pdu_session_status_opt.has_value() or session_released) {
+      service_accept->SetPduSessionStatus(pdu_session_status);
+    }
+
     uint32_t msg_len = service_accept->GetLength();
     Logger::nas_mm().debug("Size of Service Accept message %ld", msg_len);
 
@@ -1396,15 +1413,30 @@ bool amf_n1::service_request_handle(
         nc->security_ctx.value(), false, kIntegrityProtectedAndCiphered,
         NAS_MESSAGE_DOWNLINK, buffer, encoded_size, protected_nas);
 
-    psrsr->nas            = bstrcpy(protected_nas);
-    psrsr->amf_ue_ngap_id = amf_ue_ngap_id;
-    psrsr->ran_ue_ngap_id = ran_ue_ngap_id;
-
-    int ret = itti_inst->send_msg(psrsr);
+    int ret              = 0;
+    const char* msg_name = nullptr;
+    if (std::none_of(
+            psrsr->pdu_sessions.begin(), psrsr->pdu_sessions.end(),
+            [](const auto& p) { return p.second.is_n2sm_available; })) {
+      // The NAS PDU goes only in an item with N2 SM information: with no such
+      // item, send the Service Accept alone
+      auto dnt =
+          std::make_shared<itti_dl_nas_transport>(TASK_AMF_N1, TASK_AMF_N2);
+      dnt->nas            = bstrcpy(protected_nas);
+      dnt->amf_ue_ngap_id = amf_ue_ngap_id;
+      dnt->ran_ue_ngap_id = ran_ue_ngap_id;
+      msg_name            = dnt->get_msg_name();
+      ret                 = itti_inst->send_msg(dnt);
+    } else {
+      psrsr->nas            = bstrcpy(protected_nas);
+      psrsr->amf_ue_ngap_id = amf_ue_ngap_id;
+      psrsr->ran_ue_ngap_id = ran_ue_ngap_id;
+      msg_name              = psrsr->get_msg_name();
+      ret                   = itti_inst->send_msg(psrsr);
+    }
     if (0 != ret) {
       Logger::amf_n1().error(
-          "Could not send ITTI message %s to task TASK_AMF_N2",
-          psrsr->get_msg_name());
+          "Could not send ITTI message %s to task TASK_AMF_N2", msg_name);
       oai::utils::utils::bdestroy_wrapper(&protected_nas);
       cause = k5gmmCauseCongestion;
       return false;
@@ -1774,6 +1806,7 @@ bool amf_n1::service_request_handle(
     auto itti_msg = std::make_shared<itti_initial_context_setup_request>(
         TASK_AMF_N1, TASK_AMF_N2);
 
+    bool session_released = false;
     for (auto& pdu_session_id : pdu_session_to_be_activated) {
       std::shared_ptr<pdu_session_context> psc = {};
       if (!amf_app_inst->get_pdu_session_context(
@@ -1784,7 +1817,10 @@ bool amf_n1::service_request_handle(
 
       if (psc and
           (psc->up_cnx_state == up_cnx_state_e::UPCNX_STATE_DEACTIVATED)) {
-        amf_app_inst->trigger_pdu_session_up_activation(pdu_session_id, uc);
+        if (!activate_pdu_session_up_or_release(uc, pdu_session_id)) {
+          psc              = nullptr;
+          session_released = true;
+        }
       }
 
       pdu_session_info_t item = {};
@@ -1813,7 +1849,10 @@ bool amf_n1::service_request_handle(
           pdu_session_reactivation_result);
     }
     // Set PDU Session Status
-    if (pdu_session_status_opt.has_value()) {
+    if (session_released)
+      set_pdu_session_status_after_release(
+          uc, pdu_session_status_opt, pdu_session_status);
+    if (pdu_session_status_opt.has_value() or session_released) {
       service_accept->SetPduSessionStatus(pdu_session_status);
     }
 
@@ -2538,6 +2577,42 @@ void amf_n1::release_pdu_sessions_inactive_in_ue(
         "PDU Session ID %d of SUPI %s is not active in the UE, release it",
         pdu_session_id, uc->supi.c_str());
   amf_app_inst->trigger_pdu_session_release(uc, to_release);
+}
+
+//------------------------------------------------------------------------------
+bool amf_n1::activate_pdu_session_up_or_release(
+    const std::shared_ptr<ue_context>& uc, uint8_t pdu_session_id) {
+  bool sm_context_not_found = false;
+  if (amf_app_inst->trigger_pdu_session_up_activation(
+          pdu_session_id, uc, &sm_context_not_found) or
+      !sm_context_not_found)
+    return true;  // other failures keep the session, as before
+  // The SMF has no SM context: the cached N2 SM information has a stale UL
+  // TEID. Do not send it, and remove the session here as well
+  Logger::amf_n1().warn(
+      "SMF has no SM context for PDU Session ID %d of SUPI %s, release it",
+      pdu_session_id, uc->supi.c_str());
+  uc->remove_pdu_sessions_context(pdu_session_id);
+  return false;
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::set_pdu_session_status_after_release(
+    const std::shared_ptr<ue_context>& uc,
+    const std::optional<uint16_t>& pdu_session_status_opt,
+    uint16_t& pdu_session_status) {
+  if (pdu_session_status_opt.has_value()) return;  // already set per session
+  // The UE did not send the IE: give the sessions that the AMF still has
+  std::vector<std::shared_ptr<pdu_session_context>> sessions = {};
+  uc->get_pdu_sessions_context(sessions);
+  std::bitset<16> bits(0);
+  for (const auto& s : sessions) {
+    if ((s->pdu_session_id > 0) and (s->pdu_session_id <= 7))
+      bits.set(s->pdu_session_id + 8);
+    else if ((s->pdu_session_id > 7) and (s->pdu_session_id <= 15))
+      bits.set(s->pdu_session_id - 8);
+  }
+  pdu_session_status = bits.to_ulong();
 }
 
 //------------------------------------------------------------------------------
@@ -4009,6 +4084,7 @@ bool amf_n1::security_mode_complete_handle(
 
   // Activate UP for these PDU sessions
   std::map<uint8_t, pdu_session_info_t> pdu_sessions;
+  bool session_released = false;
   for (auto& pdu_session_id : pdu_session_to_be_activated) {
     std::shared_ptr<pdu_session_context> psc = {};
     if (!amf_app_inst->get_pdu_session_context(uc->supi, pdu_session_id, psc)) {
@@ -4019,7 +4095,10 @@ bool amf_n1::security_mode_complete_handle(
     // TODO:  need to check (psc->up_cnx_state ==
     // up_cnx_state_e::UPCNX_STATE_DEACTIVATED)?
     if (psc) {
-      amf_app_inst->trigger_pdu_session_up_activation(pdu_session_id, uc);
+      if (!activate_pdu_session_up_or_release(uc, pdu_session_id)) {
+        psc              = nullptr;
+        session_released = true;
+      }
     }
 
     pdu_session_info_t item = {};
@@ -4047,7 +4126,10 @@ bool amf_n1::security_mode_complete_handle(
     registration_accept->SetPduSessionReactivationResult(
         pdu_session_reactivation_result);
   }
-  if (pdu_session_status_opt.has_value()) {
+  if (session_released)
+    set_pdu_session_status_after_release(
+        uc, pdu_session_status_opt, pdu_session_status);
+  if (pdu_session_status_opt.has_value() or session_released) {
     registration_accept->SetPduSessionStatus(pdu_session_status);
   }
 
@@ -5202,6 +5284,7 @@ bool amf_n1::run_mobility_registration_update_procedure(
 
   // Activate UP for these PDU sessions
   std::map<uint8_t, pdu_session_info_t> pdu_sessions;
+  bool session_released = false;
   for (auto& pdu_session_id : pdu_session_to_be_activated) {
     std::shared_ptr<pdu_session_context> psc = {};
     if (!amf_app_inst->get_pdu_session_context(uc->supi, pdu_session_id, psc)) {
@@ -5212,7 +5295,10 @@ bool amf_n1::run_mobility_registration_update_procedure(
     // TODO:  need to check (psc->up_cnx_state ==
     // up_cnx_state_e::UPCNX_STATE_DEACTIVATED)?
     if (psc) {
-      amf_app_inst->trigger_pdu_session_up_activation(pdu_session_id, uc);
+      if (!activate_pdu_session_up_or_release(uc, pdu_session_id)) {
+        psc              = nullptr;
+        session_released = true;
+      }
     }
 
     pdu_session_info_t item = {};
@@ -5240,7 +5326,10 @@ bool amf_n1::run_mobility_registration_update_procedure(
     reg_accept->SetPduSessionReactivationResult(
         pdu_session_reactivation_result);
   }
-  if (pdu_session_status_opt.has_value()) {
+  if (session_released)
+    set_pdu_session_status_after_release(
+        uc, pdu_session_status_opt, pdu_session_status);
+  if (pdu_session_status_opt.has_value() or session_released) {
     reg_accept->SetPduSessionStatus(pdu_session_status);
   }
 

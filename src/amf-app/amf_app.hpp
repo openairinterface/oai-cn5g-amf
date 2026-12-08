@@ -960,10 +960,13 @@ class amf_app {
    * SMF
    * @param [uint8_t]pdu_session_id: PDU Session ID
    * @param [const std::shared_ptr<ue_context>&]uc: UE Context
+   * @param [bool*]sm_context_not_found: if not null, set to true when the SMF
+   * answers 404 (it has no SM context for this PDU session)
    * @return true if activation success, otherwise return false
    */
   bool trigger_pdu_session_up_activation(
-      uint8_t pdu_session_id, const std::shared_ptr<ue_context>& uc) const;
+      uint8_t pdu_session_id, const std::shared_ptr<ue_context>& uc,
+      bool* sm_context_not_found = nullptr) const;
 
   /*
    * Get the AMF's NF instance
