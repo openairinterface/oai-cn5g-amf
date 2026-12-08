@@ -541,8 +541,15 @@ void amf_app::log_dropped_payloads(
 }
 
 //------------------------------------------------------------------------------
+bool amf_app::is_ue_cm_idle(const std::string& supi) const {
+  return (amf_n1_inst != nullptr) &&
+         (amf_n1_inst->get_ue_cm_state(supi) == CM_IDLE);
+}
+
+//------------------------------------------------------------------------------
 bool amf_app::start_paging(
-    const std::shared_ptr<ue_context>& uc, buffered_n1n2_t&& buffered) {
+    const std::shared_ptr<ue_context>& uc, buffered_n1n2_t&& buffered,
+    std::optional<uint8_t> ppi) {
   // Everything reclaimed below lands in one of these vectors; their
   // destructors free every bstring they carry, on every path out of this
   // function, including the early returns.
@@ -600,6 +607,7 @@ bool amf_app::start_paging(
   // IDs are stale for a CM-IDLE UE. try_start_paging() has already refused an
   // empty one.
   dl_msg->guti = guti;
+  dl_msg->ppi  = ppi;
 
   int ret = itti_inst->send_msg(dl_msg);
   if (0 != ret) {
@@ -778,40 +786,7 @@ void amf_app::handle_itti_message(
     itti_n1n2_message_transfer_request& itti_msg) {
   // Get AMF_UE_NGAP_ID from UE context
   std::shared_ptr<ue_context> uc = get_ue_context(itti_msg.supi);
-  if (itti_msg.is_ppi_set) {  // Paging procedure
-    Logger::amf_app().info(
-        "Handle ITTI N1N2 Message Transfer Request for Paging");
-
-    // Buffer the downlink payload so that it survives the page.
-    buffered_n1n2_t buffered   = {};
-    buffered.failure_notif_uri = itti_msg.n1n2_failure_txf_notif_uri;
-    if (itti_msg.is_n1sm_set && (itti_msg.n1sm != nullptr)) {
-      buffered.n1sm        = bstrcpy(itti_msg.n1sm);
-      buffered.is_n1sm_set = (buffered.n1sm != nullptr);
-    }
-    if (itti_msg.is_n2sm_set && (itti_msg.n2sm != nullptr)) {
-      buffered.n2sm           = bstrcpy(itti_msg.n2sm);
-      buffered.is_n2sm_set    = (buffered.n2sm != nullptr);
-      buffered.n2sm_info_type = itti_msg.n2sm_info_type;
-    }
-    buffered.pdu_session_id = itti_msg.pdu_session_id;
-    // The TTL is computed HERE, by the caller, and is deliberately longer than
-    // the supervision window: the record must never expire before the
-    // transaction does, or the lazy sweep would steal a payload out from under
-    // a successful delivery. ue_context only compares against it, so no
-    // m_paging_ accessor ever reads a clock-dependent global of its own.
-    buffered.expires_at =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(kPagingResponseWindowSeconds + 2);
-
-    // start_paging() either moves `buffered` into the UE context's pending
-    // buffer - leaving this record empty - or leaves it untouched on an early
-    // return. Either way `buffered` is destroyed at the end of this block and
-    // frees exactly what it still owns: no leak, no double free, on any path.
-    // The bool result is consumed: the SBI response has already been sent
-    // (202 ATTEMPTING_TO_REACH_UE) and is not affected by it.
-    (void) start_paging(uc, std::move(buffered));
-  } else if (itti_msg.is_nrppa_pdu_set) {
+  if (itti_msg.is_nrppa_pdu_set) {
     Logger::amf_app().info(
         "Handle ITTI N1N2 Message Transfer Request for NRPPa PDU");
     auto dl_msg = std::make_shared<itti_downlink_ue_associated_nrppa_transport>(
@@ -830,22 +805,62 @@ void amf_app::handle_itti_message(
           dl_msg->get_msg_name());
     }
   } else if (itti_msg.is_n1sm_set or itti_msg.is_n2sm_set) {
-    Logger::amf_app().info("Handle ITTI N1N2 Message Transfer Request");
-    // TODO: on CM-IDLE the N1/N2 payload must be buffered and the UE paged
-    // before delivery (TS 23.502 §4.2.3.3); until then the transfer should be
-    // rejected with UE_NOT_REACHABLE rather than relayed into a dead link.
-    if (amf_n1_inst->get_ue_cm_state(itti_msg.supi) == CM_IDLE) {
-      Logger::amf_app().warn(
-          "UE %s is CM-IDLE; relaying N1/N2 anyway, DL NAS will be lost",
+    // The UE's CM state - not the presence of a PPI - decides between paging
+    // and direct delivery (TS 23.502 §4.2.3.3, TS 29.518 §5.2.2.3.1). The SBI
+    // layer chose 200/202 with the same is_ue_cm_idle() check; it is evaluated
+    // again here because the UE may have changed state since. Either way the
+    // payload is not lost: a UE that became CM-CONNECTED gets it now, and a UE
+    // that went CM-IDLE gets it once it answers the page.
+    if (is_ue_cm_idle(itti_msg.supi)) {
+      Logger::amf_app().info(
+          "Handle ITTI N1N2 Message Transfer Request: UE %s is CM-IDLE, "
+          "buffering the payload and paging",
           itti_msg.supi.c_str());
-    }
 
-    // The UE is CM-CONNECTED: deliver now, through the one delivery helper a
-    // paged UE's buffered payload also goes through
-    // (handle_itti_message(itti_paging_payload_delivery&)).
-    send_dl_n1n2(
-        uc, itti_msg.n1sm, itti_msg.is_n1sm_set, itti_msg.n2sm,
-        itti_msg.is_n2sm_set, itti_msg.n2sm_info_type, itti_msg.pdu_session_id);
+      // Buffer the downlink payload so that it survives the page.
+      buffered_n1n2_t buffered   = {};
+      buffered.failure_notif_uri = itti_msg.n1n2_failure_txf_notif_uri;
+      if (itti_msg.is_n1sm_set && (itti_msg.n1sm != nullptr)) {
+        buffered.n1sm        = bstrcpy(itti_msg.n1sm);
+        buffered.is_n1sm_set = (buffered.n1sm != nullptr);
+      }
+      if (itti_msg.is_n2sm_set && (itti_msg.n2sm != nullptr)) {
+        buffered.n2sm           = bstrcpy(itti_msg.n2sm);
+        buffered.is_n2sm_set    = (buffered.n2sm != nullptr);
+        buffered.n2sm_info_type = itti_msg.n2sm_info_type;
+      }
+      buffered.pdu_session_id = itti_msg.pdu_session_id;
+      // The TTL is computed HERE, by the caller, and is deliberately longer
+      // than the supervision window: the record must never expire before the
+      // transaction does, or the lazy sweep would steal a payload out from
+      // under a successful delivery. ue_context only compares against it, so no
+      // m_paging_ accessor ever reads a clock-dependent global of its own.
+      buffered.expires_at =
+          std::chrono::steady_clock::now() +
+          std::chrono::seconds(kPagingResponseWindowSeconds + 2);
+
+      // start_paging() either moves `buffered` into the UE context's pending
+      // buffer - leaving this record empty - or leaves it untouched on an early
+      // return. Either way `buffered` is destroyed at the end of this block and
+      // frees exactly what it still owns: no leak, no double free, on any path.
+      // The bool result is consumed: the SBI response has already been sent
+      // and is not affected by it.
+      std::optional<uint8_t> ppi = std::nullopt;
+      if (itti_msg.is_ppi_set) ppi = itti_msg.ppi;
+      (void) start_paging(uc, std::move(buffered), ppi);
+    } else {
+      Logger::amf_app().info(
+          "Handle ITTI N1N2 Message Transfer Request: UE %s is CM-CONNECTED, "
+          "delivering now",
+          itti_msg.supi.c_str());
+      // Deliver now, through the one delivery helper a paged UE's buffered
+      // payload also goes through
+      // (handle_itti_message(itti_paging_payload_delivery&)).
+      send_dl_n1n2(
+          uc, itti_msg.n1sm, itti_msg.is_n1sm_set, itti_msg.n2sm,
+          itti_msg.is_n2sm_set, itti_msg.n2sm_info_type,
+          itti_msg.pdu_session_id);
+    }
   } else if (itti_msg.is_n1lpp_set) {
     Logger::amf_app().info("Handle ITTI N1N2 Message Transfer Request LPP-NAS");
     std::shared_ptr<itti_downlink_nas_transfer> dl_msg =

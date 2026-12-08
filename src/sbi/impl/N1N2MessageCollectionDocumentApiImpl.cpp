@@ -321,15 +321,30 @@ void N1N2MessageCollectionDocumentApiImpl::n1_n2_message_transfer(
         n1N2MessageTransferReqData.getN1n2FailureTxfNotifURI();
   }
 
-  // For Paging
+  // PPI is only carried along to fill the PAGING's optional Paging Priority
+  // IE; its presence does not mean that the UE must be paged. TS 29.571
+  // defines it as 0..7, so anything else is ignored.
+  itti_msg->is_ppi_set = false;
   if (n1N2MessageTransferReqData.ppiIsSet()) {
-    itti_msg->is_ppi_set = true;
-    itti_msg->ppi        = n1N2MessageTransferReqData.getPpi();
+    const int32_t ppi = n1N2MessageTransferReqData.getPpi();
+    if ((ppi >= 0) && (ppi <= 7)) {
+      itti_msg->is_ppi_set = true;
+      itti_msg->ppi        = static_cast<uint8_t>(ppi);
+    } else {
+      Logger::amf_server().warn("Ignoring out-of-range PPI %d", ppi);
+    }
+  }
+
+  // The UE's CM state decides between paging and direct delivery, and so the
+  // response code (TS 29.518 §5.2.2.3.1): a CM-IDLE UE has its N1/N2 SM
+  // payload buffered and is paged (202 ATTEMPTING_TO_REACH_UE); a
+  // CM-CONNECTED UE gets it now (200 N1_N2_TRANSFER_INITIATED). The AMF APP
+  // task takes the same decision through the same helper.
+  if ((itti_msg->is_n1sm_set || itti_msg->is_n2sm_set) &&
+      amf_app_inst->is_ue_cm_idle(supi)) {
     response_json["cause"] =
         n1_n2_message_transfer_cause_e2str[ATTEMPTING_TO_REACH_UE];
     code = Pistache::Http::Code::Accepted;
-  } else {
-    itti_msg->is_ppi_set = false;
   }
 
   // Send response to the NF Service Consumer (e.g., SMF)

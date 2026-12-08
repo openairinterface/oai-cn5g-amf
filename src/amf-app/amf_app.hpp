@@ -9,6 +9,7 @@
 #include <boost/thread/future.hpp>
 #include <functional>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_set>
 
@@ -666,11 +667,27 @@ class amf_app {
    * @param [const std::shared_ptr<ue_context>&] uc: UE context (may be null)
    * @param [buffered_n1n2_t&&] buffered: the payload to deliver once the UE
    * answers; the caller must have set its `expires_at`
+   * @param [std::optional<uint8_t>] ppi: PPI of the triggering transfer, if
+   * present; only used to fill the PAGING's optional Paging Priority IE
    * @return true if the payload is accounted for by a paging transaction
    * (started now or already running), false if nothing will page for it
    */
   bool start_paging(
-      const std::shared_ptr<ue_context>& uc, buffered_n1n2_t&& buffered);
+      const std::shared_ptr<ue_context>& uc, buffered_n1n2_t&& buffered,
+      std::optional<uint8_t> ppi);
+
+  /*
+   * Whether a downlink N1/N2 SM payload for this UE must be buffered and the
+   * UE paged (CM-IDLE) rather than delivered now (CM-CONNECTED). This is the
+   * single decision used both by the SBI layer to choose 202
+   * ATTEMPTING_TO_REACH_UE vs 200 N1_N2_TRANSFER_INITIATED, and by the
+   * N1N2MessageTransfer handler to choose paging vs direct delivery (TS 29.518
+   * §5.2.2.3.1, TS 23.502 §4.2.3.3). The PPI plays no part in it.
+   *
+   * @param [const std::string&] supi: UE's SUPI
+   * @return true if the UE is CM-IDLE
+   */
+  bool is_ue_cm_idle(const std::string& supi) const;
 
   /*
    * Log one error per downlink N1/N2 payload that is being thrown away, and
