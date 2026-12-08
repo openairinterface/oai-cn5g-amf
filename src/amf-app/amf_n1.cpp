@@ -802,6 +802,21 @@ void amf_n1::nas_signalling_establishment_request_handle(
     // A NAS signalling connection is established for a UE that may be
     // CM-IDLE with running timers (any registration type, Service Request)
     stop_mobile_reachable_timers(nc);
+    // The N2 connection for this UE now exists: CM-IDLE -> CM-CONNECTED
+    // (TS 23.501 section 5.3.3.2.2). Without this, a UE returning from
+    // CM-IDLE stays CM-IDLE in the AMF, and a later N1N2MessageTransfer is
+    // buffered and paged instead of being delivered.
+    cm_state_t cm_state = CM_CONNECTED;
+    get_5gcm_state(nc, cm_state);
+    if (cm_state != CM_CONNECTED) {
+      set_5gcm_state(nc, CM_CONNECTED);
+      if (!nc->supi.empty()) {
+        Logger::amf_n1().debug(
+            "Signal the UE Reachability Status Event notification for SUPI %s",
+            nc->supi.c_str());
+        event_sub.ue_reachability_status(nc->supi, CM_CONNECTED);
+      }
+    }
   }
 
   uint8_t message_type =
