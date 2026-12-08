@@ -358,8 +358,8 @@ void amf_n2::handle_itti_message(std::shared_ptr<itti_paging>& itti_msg) {
     return;
   }
 
-  // TODO: forward PPI/5QI/ARP as RANPagingPriority and page every TAI in the
-  // UE registration area (TS 23.501 §5.4.3.3, TS 38.413 §9.3.3.1).
+  // TODO: page every TAI in the UE registration area (TS 23.501 §5.4.3.3,
+  // TS 38.413 §9.3.3.1).
 
   // Get NAS context
   // TODO: cross-task read of nas_context.
@@ -444,6 +444,13 @@ void amf_n2::handle_itti_message(std::shared_ptr<itti_paging>& itti_msg) {
   std::vector<struct Tai_s> list;
   list.push_back(tai);
   paging_msg.setTaiListForPaging(list);
+
+  // Paging Priority is optional: it is filled from the PPI only when the
+  // N1N2MessageTransfer that triggered this page carried one. The PPI plays no
+  // part in deciding whether to page; that is decided by the CM state.
+  if (itti_msg->ppi.has_value()) {
+    paging_msg.setPagingPriority(itti_msg->ppi.value());
+  }
 
   // Encode message
   uint8_t* buf     = nullptr;

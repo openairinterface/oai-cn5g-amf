@@ -21,6 +21,8 @@
 #include "utils.hpp"
 #include "GlobalRanNodeId.h"
 
+#include <optional>
+
 using namespace oai::ngap;
 using namespace sctp;
 
@@ -315,6 +317,7 @@ class itti_paging : public itti_msg_n2 {
     ran_ue_ngap_id = 0;
     amf_ue_ngap_id = INVALID_AMF_UE_NGAP_ID;
     guti           = {};
+    ppi            = std::nullopt;
   }
   itti_paging(const itti_paging&) = delete;
 
@@ -322,6 +325,9 @@ class itti_paging : public itti_msg_n2 {
   uint32_t ran_ue_ngap_id;
   uint64_t amf_ue_ngap_id;
   std::string guti;
+  // PPI of the N1N2MessageTransfer that triggered the page, if it carried one.
+  // Only used to fill the optional Paging Priority IE.
+  std::optional<uint8_t> ppi;
 };
 
 class itti_handover_request_ack : public itti_msg_n2 {

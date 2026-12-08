@@ -67,9 +67,11 @@ Based on document **3GPP TS 23.501 V16.14.0 §6.2.1**.
 **Note on ID 5**: CN-initiated paging of a CM-IDLE UE (TS 23.502 §4.2.3.3) is
 supported with the following limitations:
 
-- Paging is triggered only by an N1N2MessageTransfer that carries a PPI. The
-  PPI value is not encoded as NGAP Paging Priority, and a transfer without a PPI
-  for a CM-IDLE UE is not paged.
+- Paging is triggered by an N1N2MessageTransfer carrying N1 SM and/or N2 SM
+  information for a CM-IDLE UE (202 `ATTEMPTING_TO_REACH_UE`); for a
+  CM-CONNECTED UE the payload is delivered immediately (200
+  `N1_N2_TRANSFER_INITIATED`). The PPI, when present, only fills the NGAP
+  Paging Priority IE. N1 LPP and NRPPa transfers are never paged.
 - NGAP Paging is sent once, without retransmission, to the last-serving gNB
   only (not to all NG-RAN nodes of the UE's TAI list / registration area), so a
   UE that moved to another gNB while idle may not be reached.
