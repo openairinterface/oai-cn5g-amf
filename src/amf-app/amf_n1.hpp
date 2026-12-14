@@ -1133,7 +1133,7 @@ class amf_n1 {
    *
    * INVARIANT IT EXISTS TO ENFORCE: nothing may unbind a ue_context's 5G-GUTI,
    * its SUPI or its nas_ctx while a paging transaction is open without first
-   * calling this. The window timer resolves the context by 5G-GUTI ONLY, the
+   * calling this. The window timer resolves the context by SUPI ONLY, the
    * lazy TTL sweep needs a further push (which resolves by SUPI ONLY), and no
    * live code path in this tree destroys a ue_context once its nas_ctx is
    * null - so after any of those three unbinds the transaction and its buffer

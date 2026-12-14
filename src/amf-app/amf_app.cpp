@@ -325,7 +325,7 @@ void amf_app_task(void*) {
                   to->timer_id, to->arg2_user);
               break;
             case TASK_AMF_PAGING_WINDOW_EXPIRE:
-              // arg2_user carries the 5G-GUTI
+              // arg2_user carries the SUPI
               amf_app_inst->paging_window_timeout(to->timer_id, to->arg2_user);
               break;
             default:
@@ -648,14 +648,12 @@ bool amf_app::start_paging(
   }
 
   // Arm the one-shot supervision window. This is NOT T3513: its expiry drops
-  // the buffer and never re-pages. It is keyed on the 5G-GUTI because a paging
-  // response rekeys the UE context and changes the amf_ue_ngap_id. NOTE: the
-  // AMF does not reallocate the 5G-GUTI after paging in this slice; a future
-  // phase that does must remove this timer before rebinding, or it would orphan
-  // it.
+  // the buffer and never re-pages. It is keyed on the SUPI: a paging response
+  // changes the amf_ue_ngap_id, and a Registration Request response
+  // reallocates the 5G-GUTI, but the SUPI stays.
   timer_id_t timer_id = itti_inst->timer_setup(
       kPagingResponseWindowSeconds, 0, TASK_AMF_APP,
-      TASK_AMF_PAGING_WINDOW_EXPIRE, guti);
+      TASK_AMF_PAGING_WINDOW_EXPIRE, uc->supi);
   if (ITTI_INVALID_TIMER_ID == timer_id) {
     Logger::amf_app().error(
         "Could not arm the paging response window for GUTI %s", guti.c_str());
@@ -687,21 +685,21 @@ void amf_app::abandon_paging(
 
 //------------------------------------------------------------------------------
 void amf_app::paging_window_timeout(
-    timer_id_t timer_id, const std::string& guti) {
+    timer_id_t timer_id, const std::string& supi) {
   if (ITTI_INVALID_TIMER_ID == timer_id) {
     Logger::amf_app().error(
-        "Paging response window expired with an invalid timer id for GUTI %s; "
+        "Paging response window expired with an invalid timer id for SUPI %s; "
         "ignoring it",
-        guti.c_str());
+        supi.c_str());
     return;
   }
 
-  std::shared_ptr<ue_context> uc = find_ue_by_guti(guti);
+  std::shared_ptr<ue_context> uc = get_ue_context(supi);
   if (uc == nullptr) {
     Logger::amf_app().debug(
-        "Paging response window (timer %u) expired for GUTI %s but the UE "
+        "Paging response window (timer %u) expired for SUPI %s but the UE "
         "context is gone; nothing to reclaim",
-        timer_id, guti.c_str());
+        timer_id, supi.c_str());
     return;
   }
 
@@ -710,17 +708,18 @@ void amf_app::paging_window_timeout(
   // superseded transaction can neither terminate nor drain the live one.
   if (!uc->clear_paging_state(timer_id)) {
     Logger::amf_app().debug(
-        "Ignoring a stale paging response window expiry (timer %u) for GUTI "
+        "Ignoring a stale paging response window expiry (timer %u) for SUPI "
         "%s: it does not belong to the transaction in flight",
-        timer_id, guti.c_str());
+        timer_id, supi.c_str());
     return;
   }
 
   Logger::amf_app().warn(
-      "The paging response window (%u s) expired for GUTI %s: the UE did not "
+      "The paging response window (%u s) expired for SUPI %s: the UE did not "
       "answer. (for this version) NOT re-paging",
-      kPagingResponseWindowSeconds, guti.c_str());
+      kPagingResponseWindowSeconds, supi.c_str());
 
+  const std::string guti               = uc->get_guti();
   std::vector<buffered_n1n2_t> live    = {};
   std::vector<buffered_n1n2_t> expired = {};
   uc->take_pending_payloads(live, expired);

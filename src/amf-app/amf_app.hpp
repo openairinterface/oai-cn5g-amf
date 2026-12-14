@@ -724,10 +724,10 @@ class amf_app {
    * transaction and reclaim its buffered payloads. NEVER re-pages.
    * @param [timer_id_t] timer_id: the expiring timer, matched against the
    * transaction in flight so that a stale expiry is inert
-   * @param [const std::string&] guti: 5G-GUTI the transaction was keyed on
+   * @param [const std::string&] supi: SUPI the window timer was keyed on
    * @return void
    */
-  void paging_window_timeout(timer_id_t timer_id, const std::string& guti);
+  void paging_window_timeout(timer_id_t timer_id, const std::string& supi);
 
   /*
    * Send one downlink N1 SM / N2 SM payload to a CM-CONNECTED UE. This is the

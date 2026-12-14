@@ -2899,17 +2899,10 @@ void amf_n1::set_guti_2_nas_context(
         nc->amf_ue_ngap_id, guti.c_str());
     return;
   }
-  // NOTE (and this ordering is load-bearing): the context's own GUTI is set
-  // BEFORE bind_guti(), which makes bind_guti()'s "erase the previously bound
-  // key" branch (ue_context_store.hpp) dead - it compares the key it is about
-  // to bind against a value that already equals it. A paging window timer is
-  // keyed on the 5G-GUTI the page went out under, and it is that dead branch
-  // which leaves the old key in by_guti_ and lets the timer still resolve the
-  // UE after a re-registration reallocated the GUTI. Swapping these two lines
-  // would silently orphan every in-flight paging transaction of a UE that
-  // re-registers. See plan-minimal.md risk R4.
-  uc->set_guti(guti);
+  // bind_guti() BEFORE set_guti(): bind_guti() erases the context's previous
+  // GUTI key, so an obsolete GUTI does not stay an alias of this context.
   amf_app_inst->bind_guti(guti, uc);
+  uc->set_guti(guti);
 }
 
 //------------------------------------------------------------------------------
@@ -4311,9 +4304,10 @@ bool amf_n1::security_mode_complete_handle(
       std::to_string(amf_cfg->guami.amf_pointer),
       amf_conv::tmsi_to_string(tmsi));
 
-  // Store GUTI
-  uc->set_guti(guti);
+  // Store GUTI. bind_guti() BEFORE set_guti(): bind_guti() erases the
+  // context's previous GUTI key.
   amf_app_inst->bind_guti(guti, uc);
+  uc->set_guti(guti);
   nc->guti = std::make_optional<std::string>(guti);
 
   if (!nc->security_ctx.has_value()) {
