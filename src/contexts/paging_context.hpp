@@ -26,7 +26,7 @@ extern "C" {
 enum class paging_state_e : uint8_t {
   kIdle,        // no paging transaction in flight
   kInProgress,  // PAGING sent, waiting for the UE to answer
-  kResponded,   // the UE answered; the buffer is being drained
+  kResponded,   // the UE answered; its drained payloads are being delivered
   kAbandoned    // the response window expired; the buffer is being dropped
 };
 

@@ -606,18 +606,19 @@ bool amf_app::start_paging(
   // CM-CONNECTED. In the latter case, claim the transaction (no window timer
   // is armed yet) and deliver the buffer now instead of paging.
   if (!is_ue_cm_idle(uc->supi)) {
-    std::string guti_key    = {};
-    uint32_t epoch          = 0;
-    timer_id_t window_timer = ITTI_INVALID_TIMER_ID;
+    std::string guti_key                 = {};
+    uint32_t epoch                       = 0;
+    timer_id_t window_timer              = ITTI_INVALID_TIMER_ID;
+    std::vector<buffered_n1n2_t> live    = {};
+    std::vector<buffered_n1n2_t> expired = {};
     // false: N1 has already claimed the transaction and delivers the buffer
-    if (!uc->begin_paging_response(guti_key, epoch, window_timer)) return true;
+    if (!uc->begin_paging_response(
+            guti_key, epoch, window_timer, live, expired))
+      return true;
     Logger::amf_app().info(
         "UE %s became CM-CONNECTED before the PAGING was sent; delivering the "
         "buffered payload(s) now",
         uc->supi.c_str());
-    std::vector<buffered_n1n2_t> live    = {};
-    std::vector<buffered_n1n2_t> expired = {};
-    uc->take_pending_payloads(live, expired);
     log_dropped_payloads(Logger::amf_app(), guti, "record expired", expired);
     for (const auto& record : live) {
       send_dl_n1n2(

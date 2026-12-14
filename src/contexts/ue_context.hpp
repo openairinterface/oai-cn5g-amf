@@ -174,14 +174,20 @@ class ue_context {
   //   * `epoch_out`     - the transaction's sequence number, so the response
   //     log line can be matched to the page log line.
   //   * `timer_out`     - the window timer to remove, WITH NO LOCK HELD.
+  //   * `live_out`, `expired_out` - this transaction's buffered payloads,
+  //     partitioned as by take_pending_payloads(). Draining under the same lock
+  //     keeps a payload buffered for a newer transaction, opened while this one
+  //     is kResponded, out of this transaction's drain.
   // The stored window timer id is zeroed here, so an expiry that was already
   // queued when this ran finds a mismatch in clear_paging_state() and is inert.
   //
-  // The state is deliberately left at kResponded, not kIdle: the buffer is
-  // being drained by the caller and the transaction is not over until it has
-  // been. The caller MUST finish with end_paging_response(epoch_out).
+  // The state is deliberately left at kResponded, not kIdle: the payloads are
+  // being delivered by the caller and the transaction is not over until they
+  // have been. The caller MUST finish with end_paging_response(epoch_out).
   bool begin_paging_response(
-      std::string& guti_key_out, uint32_t& epoch_out, timer_id_t& timer_out);
+      std::string& guti_key_out, uint32_t& epoch_out, timer_id_t& timer_out,
+      std::vector<buffered_n1n2_t>& live_out,
+      std::vector<buffered_n1n2_t>& expired_out);
 
   // kResponded -> kIdle, only if `epoch` is still the transaction in flight.
   // A newer transaction opened meanwhile is left untouched. Returns false and

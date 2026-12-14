@@ -298,7 +298,11 @@ bool ue_context::clear_paging_state(timer_id_t expected_or_zero) {
 
 //------------------------------------------------------------------------------
 bool ue_context::begin_paging_response(
-    std::string& guti_key_out, uint32_t& epoch_out, timer_id_t& timer_out) {
+    std::string& guti_key_out, uint32_t& epoch_out, timer_id_t& timer_out,
+    std::vector<buffered_n1n2_t>& live_out,
+    std::vector<buffered_n1n2_t>& expired_out) {
+  const std::chrono::steady_clock::time_point now =
+      std::chrono::steady_clock::now();
   std::unique_lock lock(m_paging_);
   if (paging_.state != paging_state_e::kInProgress) return false;
   paging_.state = paging_state_e::kResponded;
@@ -307,6 +311,16 @@ bool ue_context::begin_paging_response(
   timer_out     = paging_.window_timer_id;
   // Disown the window timer before releasing the lock
   paging_.window_timer_id = 0;
+  // Drain under the same lock: a record pushed after this belongs to a newer
+  // transaction, never to this one.
+  for (auto& record : pending_) {
+    if (record.expires_at <= now) {
+      expired_out.push_back(std::move(record));
+    } else {
+      live_out.push_back(std::move(record));
+    }
+  }
+  pending_.clear();
   return true;
 }
 

@@ -953,8 +953,13 @@ void amf_n1::complete_paging_if_any(
   std::string guti_key    = {};
   uint32_t epoch          = 0;
   timer_id_t window_timer = ITTI_INVALID_TIMER_ID;
+  // `live` and `expired` own every record they are handed. Whatever happens
+  // below, their destructors free the bstrings still in them exactly once.
+  std::vector<buffered_n1n2_t> live    = {};
+  std::vector<buffered_n1n2_t> expired = {};
 
-  if (!uc->begin_paging_response(guti_key, epoch, window_timer)) return;
+  if (!uc->begin_paging_response(guti_key, epoch, window_timer, live, expired))
+    return;
 
   Logger::amf_n1().info(
       "SUPI %s answered paging transaction %u (GUTI %s)", uc->supi.c_str(),
@@ -963,12 +968,6 @@ void amf_n1::complete_paging_if_any(
   if (window_timer != ITTI_INVALID_TIMER_ID) {
     itti_inst->timer_remove(window_timer);
   }
-
-  // `live` and `expired` own every record they are handed. Whatever happens
-  // below, their destructors free the bstrings still in them exactly once.
-  std::vector<buffered_n1n2_t> live    = {};
-  std::vector<buffered_n1n2_t> expired = {};
-  uc->take_pending_payloads(live, expired);
 
   amf_app::log_dropped_payloads(
       Logger::amf_n1(), guti_key,
