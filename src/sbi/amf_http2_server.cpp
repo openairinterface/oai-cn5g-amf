@@ -1066,6 +1066,9 @@ void amf_http2_server::n1_n2_message_transfer_handler(
         if (parts.count(n2_content_id) == 0 ||
             parts[n2_content_id].body.size() == 0) {
           Logger::amf_server().error("Missing n2sm MIME part");
+          code = oai::common::sbi::http_status_code::BAD_REQUEST;
+          response_json["cause"] =
+              n1_n2_message_transfer_cause_e2str[N1_MSG_NOT_TRANSFERRED];
 
           res.write_head(code);
           res.end(response_json.dump().c_str());
@@ -1131,6 +1134,9 @@ void amf_http2_server::n1_n2_message_transfer_handler(
         if (parts.count(n2_content_id) == 0 ||
             parts[n2_content_id].body.size() == 0) {
           Logger::amf_server().error("Missing n2sm MIME part");
+          code = oai::common::sbi::http_status_code::BAD_REQUEST;
+          response_json["cause"] =
+              n1_n2_message_transfer_cause_e2str[N1_MSG_NOT_TRANSFERRED];
 
           res.write_head(code);
           res.end(response_json.dump().c_str());
@@ -1206,6 +1212,10 @@ void amf_http2_server::n1_n2_message_transfer_handler(
 
         if (parts.count(n1_content_id) == 0 ||
             parts[n1_content_id].body.size() == 0) {
+          Logger::amf_server().error("Missing n1sm MIME part");
+          code = oai::common::sbi::http_status_code::BAD_REQUEST;
+          response_json["cause"] =
+              n1_n2_message_transfer_cause_e2str[N1_MSG_NOT_TRANSFERRED];
           res.write_head(code);
           res.end(response_json.dump().c_str());
           return;
