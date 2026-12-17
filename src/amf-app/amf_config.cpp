@@ -40,6 +40,9 @@ void amf_support_features::from_yaml(const YAML::Node& node) {
   if (node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_PCF]) {
     m_enable_pcf.from_yaml(node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_PCF]);
   }
+  if (node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_LMF]) {
+    m_enable_lmf.from_yaml(node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_LMF]);
+  }
   if (node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_ACCESS_AND_MOBILITY_SUBSCRIPTION_DATA_RETRIEVAL]) {
     m_enable_access_and_mobility_subscription_data_retrieval.from_yaml(
         node[AMF_CONFIG_SUPPORT_FEATURES_ENABLE_ACCESS_AND_MOBILITY_SUBSCRIPTION_DATA_RETRIEVAL]);
@@ -109,6 +112,14 @@ std::string amf_support_features::to_string(const std::string& indent) const {
       BASE_FORMATTER, INNER_LIST_ELEM,
       AMF_CONFIG_SUPPORT_FEATURES_ENABLE_PCF_LABEL, inner_width,
       enable_pcf_string));
+
+  std::string enable_lmf_string = m_enable_lmf.get_value() ?
+                                      AMF_CONFIG_OPTION_YES_STR :
+                                      AMF_CONFIG_OPTION_NO_STR;
+  out.append(indent).append(fmt::format(
+      BASE_FORMATTER, INNER_LIST_ELEM,
+      AMF_CONFIG_SUPPORT_FEATURES_ENABLE_LMF_LABEL, inner_width,
+      enable_lmf_string));
 
   std::string enable_access_and_mobility_subscription_data_retrieval_string =
       m_enable_access_and_mobility_subscription_data_retrieval.get_value() ?
@@ -198,6 +209,11 @@ bool amf_support_features::get_option_enable_nssf() const {
 //------------------------------------------------------------------------------
 bool amf_support_features::get_option_enable_pcf() const {
   return m_enable_pcf.get_value();
+}
+
+//------------------------------------------------------------------------------
+bool amf_support_features::get_option_enable_lmf() const {
+  return m_enable_lmf.get_value();
 }
 
 //------------------------------------------------------------------------------
@@ -966,7 +982,7 @@ amf_config::amf_config(
       oai::config::AMF_CONFIG_NAME, oai::config::AUSF_CONFIG_NAME,
       oai::config::SMF_CONFIG_NAME, oai::config::UDM_CONFIG_NAME,
       oai::config::NRF_CONFIG_NAME, oai::config::NSSF_CONFIG_NAME,
-      oai::config::PCF_CONFIG_NAME};
+      oai::config::PCF_CONFIG_NAME, oai::config::LMF_CONFIG_NAME};
   m_used_config_values = {
       oai::config::LOG_LEVEL_CONFIG_NAME,
       oai::config::REGISTER_NF_CONFIG_NAME,
@@ -1008,6 +1024,10 @@ amf_config::amf_config(
   auto m_pcf = std::make_shared<nf>(
       "PCF", "oai-pcf", sbi_interface("SBI", "oai-pcf", 80, "v1", ""));
   add_nf(oai::config::PCF_CONFIG_NAME, m_pcf);
+
+  auto m_lmf = std::make_shared<nf>(
+      "LMF", "oai-lmf", sbi_interface("SBI", "oai-lmf", 80, "v1", ""));
+  add_nf(oai::config::LMF_CONFIG_NAME, m_lmf);
 
   update_used_nfs();
   smf_addr.ipv4_addr.s_addr  = INADDR_ANY;
@@ -1083,6 +1103,9 @@ void amf_config::pre_process() {
     if (amf_local->get_support_features().get_option_enable_pcf()) {
       get_nf(PCF_CONFIG_NAME)->set_config();
     }
+    if (amf_local->get_support_features().get_option_enable_lmf()) {
+      get_nf(LMF_CONFIG_NAME)->set_config();
+    }
   } else {
     std::shared_ptr<nf> ausf = get_nf(AUSF_CONFIG_NAME);
     ausf->unset_config();
@@ -1110,6 +1133,7 @@ void amf_config::pre_process() {
     support_features.enable_nf_registration   = false;
     support_features.enable_nssf              = false;
     support_features.enable_pcf               = false;
+    support_features.enable_lmf               = false;
     support_features.enable_access_and_mobility_subscription_data_retrieval =
         false;
     support_features.enable_am_policy_association = false;
@@ -1122,6 +1146,8 @@ void amf_config::pre_process() {
         amf_local->get_support_features().get_option_enable_nssf();
     support_features.enable_pcf =
         amf_local->get_support_features().get_option_enable_pcf();
+    support_features.enable_lmf =
+        amf_local->get_support_features().get_option_enable_lmf();
     support_features.enable_access_and_mobility_subscription_data_retrieval =
         amf_local->get_support_features()
             .get_option_enable_access_and_mobility_subscription_data_retrieval();
@@ -1240,6 +1266,14 @@ void amf_config::pre_process() {
     pcf_addr.api_version = get_nf(PCF_CONFIG_NAME)->get_sbi().get_api_version();
     pcf_addr.uri_root =
         get_nf(PCF_CONFIG_NAME)->get_sbi().get_url(amf_cfg->enable_tls());
+  }
+
+  if (get_nf(oai::config::LMF_CONFIG_NAME)) {
+    lmf_addr.api_version =
+        get_nf(oai::config::LMF_CONFIG_NAME)->get_sbi().get_api_version();
+    lmf_addr.uri_root = get_nf(oai::config::LMF_CONFIG_NAME)
+                            ->get_sbi()
+                            .get_url(amf_cfg->enable_tls());
   }
 
   // NAS conf
@@ -1415,9 +1449,7 @@ void amf_config::display() {
 
   if (support_features.enable_lmf) {
     Logger::config().info("- LMF:");
-    Logger::config().info(
-        "    IP Addr ...............: %s", inet_ntoa(lmf_addr.ipv4_addr));
-    Logger::config().info("    Port ..................: %d", lmf_addr.port);
+    Logger::config().info("    URI root ..............: %s", lmf_addr.uri_root);
     Logger::config().info(
         "    API version ...........: %s", lmf_addr.api_version.c_str());
   }

@@ -2157,6 +2157,8 @@ bool amf_sbi::send_http_request(
     return false;
   }
 
+  response_code = http_response.status_code;
+
   std::string json_data_response = {};
   std::string n1sm               = {};
   std::string n2sm               = {};
@@ -2198,6 +2200,9 @@ bool amf_sbi::send_http_request(
     // TODO:
 
   } else {  // Response with success code
+    // Nothing to parse, e.g., 204 No Content
+    if (http_response.body.empty()) return true;
+
     try {
       response_data = nlohmann::json::parse(json_data_response);
     } catch (nlohmann::json::exception& e) {
