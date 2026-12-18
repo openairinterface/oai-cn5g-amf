@@ -1081,6 +1081,31 @@ class amf_n1 {
       const std::optional<uint16_t>& pdu_session_status_opt,
       bool initial_registration);
 
+  /*
+   * Activate the UP of a PDU session at the SMF. If the SMF has no SM context
+   * for it (404), remove the PDU session in the AMF, so the AMF does not send
+   * a stale N2 SM information to the gNB. Other failures keep the session
+   * @param [const std::shared_ptr<ue_context>&] uc: UE context
+   * @param [uint8_t] pdu_session_id: PDU Session ID
+   * @return false if the session is removed, otherwise true
+   */
+  bool activate_pdu_session_up_or_release(
+      const std::shared_ptr<ue_context>& uc, uint8_t pdu_session_id);
+
+  /*
+   * After a PDU session is removed: if the UE did not send PDU Session Status,
+   * set it from the PDU sessions that the AMF still has, so the UE also
+   * releases the removed one
+   * @param [const std::shared_ptr<ue_context>&] uc: UE context
+   * @param [const std::optional<uint16_t>&] pdu_session_status_opt: PDU Session
+   * Status from the UE
+   * @param [uint16_t&] pdu_session_status: PDU Session Status to send
+   */
+  void set_pdu_session_status_after_release(
+      const std::shared_ptr<ue_context>& uc,
+      const std::optional<uint16_t>& pdu_session_status_opt,
+      uint16_t& pdu_session_status);
+
   // for Event Handling
   bs2::connection ee_ue_location_report_connection;
   bs2::connection ee_ue_reachability_status_connection;

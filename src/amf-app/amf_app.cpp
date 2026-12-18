@@ -3366,7 +3366,8 @@ bool amf_app::trigger_pdu_session_up_activation(
 
 //------------------------------------------------------------------------------
 bool amf_app::trigger_pdu_session_up_activation(
-    uint8_t pdu_session_id, const std::shared_ptr<ue_context>& uc) const {
+    uint8_t pdu_session_id, const std::shared_ptr<ue_context>& uc,
+    bool* sm_context_not_found) const {
   Logger::amf_app().debug("Trigger PDU Session UP Activation towards SMF");
 
   std::shared_ptr<pdu_session_context> psc = {};
@@ -3430,6 +3431,10 @@ bool amf_app::trigger_pdu_session_up_activation(
         } else {
           Logger::amf_app().warn(
               "Failed to activate the UP for this PDU session!");
+          if (sm_context_not_found and
+              (http_response_code ==
+               oai::common::sbi::http_status_code::NOT_FOUND))
+            *sm_context_not_found = true;
         }
       }
     } else {
