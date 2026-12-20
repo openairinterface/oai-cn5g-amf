@@ -1943,6 +1943,9 @@ bool amf_sbi::send_http_request(
       parser.get(oai::utils::JSON_CONTENT_ID_MIME, json_data_response);
       parser.get(oai::utils::N1_SM_CONTENT_ID, n1sm);
       parser.get(oai::utils::N2_SM_CONTENT_ID, n2sm);
+      // parse() also returns true for a plain JSON body, which has no parts
+      if (json_data_response.empty() and !n1sm and !n2sm)
+        json_data_response = http_response.body;
     }
   }
 
