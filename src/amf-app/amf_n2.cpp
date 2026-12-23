@@ -340,26 +340,29 @@ amf_n2::~amf_n2() {}
 void amf_n2::handle_itti_message(std::shared_ptr<itti_paging>& itti_msg) {
   Logger::amf_n2().debug("Handle Paging message...");
 
-  // Get UE NGAP Context
-  std::shared_ptr<ue_ngap_context> unc = {};
-  if (!get_ngap_ctx_by_ran_amf(
-          itti_msg->ran_ue_ngap_id, itti_msg->amf_ue_ngap_id, unc))
-    return;
-
-  if (unc->amf_ue_ngap_id != itti_msg->amf_ue_ngap_id) {
-    // Abort on an inconsistent AMF UE NGAP ID
+  // In CM-IDLE, we must resolve the UE by its 5G-GUTI since other NGAP Ids have
+  // been removed.
+  if (itti_msg->guti.empty()) {
     Logger::amf_n2().error(
-        "The requested UE (amf_ue_ngap_id: " AMF_UE_NGAP_ID_FMT
-        ") is not valid, existed UE "
-        "which's amf_ue_ngap_id (" AMF_UE_NGAP_ID_FMT "); aborting Paging",
-        itti_msg->amf_ue_ngap_id, unc->amf_ue_ngap_id);
+        "Paging requested without a 5G-GUTI (amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+        "); aborting Paging",
+        itti_msg->amf_ue_ngap_id);
     return;
   }
 
-  // TODO: forward PPI/5QI/ARP as RANPagingPriority and page every TAI in the
-  // UE registration area (TS 23.501 §5.4.3.3, TS 38.413 §9.3.3.1).
+  std::shared_ptr<ue_context> uc =
+      amf_app_inst->find_ue_by_guti(itti_msg->guti);
+  if (uc == nullptr) {
+    Logger::amf_n2().error(
+        "No UE context with GUTI %s; aborting Paging", itti_msg->guti.c_str());
+    return;
+  }
 
-  // get NAS context
+  // TODO: page every TAI in the UE registration area (TS 23.501 §5.4.3.3,
+  // TS 38.413 §9.3.3.1).
+
+  // Get NAS context
+  // TODO: cross-task read of nas_context.
   std::shared_ptr<nas_context> nc = {};
   if (!amf_n1_inst->get_nas_ctx_by_amf_ue_id(itti_msg->amf_ue_ngap_id, nc) ||
       (nc == nullptr)) {
@@ -374,31 +377,96 @@ void amf_n2::handle_itti_message(std::shared_ptr<itti_paging>& itti_msg) {
     return;
   }
 
-  PagingMsg paging_msg = {};
+  // Get the PAGING PDU needs under only one shared lock
+  std::string s_setid      = {};
+  std::string s_pointer    = {};
+  std::string s_tmsi       = {};
+  Tai_t tai                = {};
+  sctp_assoc_id_t assoc_id = 0;
+  std::string missing      = {};
+  if (!uc->get_paging_snapshot(
+          s_setid, s_pointer, s_tmsi, tai, assoc_id, missing)) {
+    Logger::amf_n2().error(
+        "Incomplete paging state for GUTI %s: %s must be seeded before a "
+        "PAGING can be built; aborting Paging",
+        itti_msg->guti.c_str(), missing.c_str());
+    return;
+  }
+
+  // Validate the GNB before sending paging message
+  std::shared_ptr<gnb_context> gc = {};
+  if (!assoc_id_2_gnb_context(assoc_id, gc) || (gc == nullptr)) {
+    Logger::amf_n2().warn(
+        "The last-serving gNB (assoc id %d) of GUTI %s is gone; aborting "
+        "Paging",
+        assoc_id, itti_msg->guti.c_str());
+    return;
+  }
+
+  // Verify that the TAI is one the gNB broadcasts.
+  bool tai_found = false;
+  for (auto const& it : gc->supported_ta_list) {
+    for (auto const& plmn_item : it.getBroadcastPlmnList()) {
+      oai::ngap::PlmnId plmn_id = plmn_item.getPlmn();
+      oai::ngap::TAC tac        = it.getTac();
+      if (plmn_id.getMcc() == tai.mcc && plmn_id.getMnc() == tai.mnc &&
+          tac.get() == tai.tac) {
+        tai_found = true;
+        break;
+      }
+    }
+    if (tai_found) break;
+  }
+  if (!tai_found) {
+    Logger::amf_n2().warn(
+        "TAI (MCC %s, MNC %s, TAC %d) is not included in the supported TA List "
+        "of the last-serving gNB (assoc id %d); sending PAGING anyway",
+        tai.mcc.c_str(), tai.mnc.c_str(), tai.tac, assoc_id);
+  }
+
   Logger::amf_n2().debug(
-      " UE NGAP Context, s_setid (%d), s_pointer (%d), s_tmsi (%d)",
-      unc->s_setid, unc->s_pointer, unc->s_tmsi);
-  paging_msg.setUePagingIdentity(unc->s_setid, unc->s_pointer, unc->s_tmsi);
+      "UE Paging Identity: s_setid (%s), s_pointer (%s), s_tmsi (%s)",
+      s_setid.c_str(), s_pointer.c_str(), s_tmsi.c_str());
 
-  std ::vector<struct Tai_s> list;
-  Tai_t tai = {};
-  tai.mcc   = unc->tai.mcc;
-  tai.mnc   = unc->tai.mnc;
-  tai.tac   = unc->tai.tac;
+  PagingMsg paging_msg = {};
 
+  // NOTE: IE ORDER IS NORMATIVE. TS 38.413 §9.4.1: "IEs shall be ordered (in
+  // an IE container) in the order they appear in object set definitions", and a
+  // message that is not so constructed "shall be considered as Abstract Syntax
+  // Error". The PAGING object set, TS 38.413 §9.4.4 (p.381), orders the IEs
+  //   1 UEPagingIdentity (115, mandatory)
+  //   2 PagingDRX        (50, optional)
+  //   3 TAIListForPaging (103, mandatory)
+  //   4 PagingPriority   (52, optional)
+
+  paging_msg.setUePagingIdentity(s_setid, s_pointer, s_tmsi);
+
+  std::vector<struct Tai_s> list;
   list.push_back(tai);
   paging_msg.setTaiListForPaging(list);
 
-  uint8_t buffer[BUFFER_SIZE_512];
-  int encoded_size = paging_msg.Encode(buffer, BUFFER_SIZE_512);
-  if ((encoded_size < 0) || (encoded_size > BUFFER_SIZE_512)) {
-    Logger::amf_n2().error("Encoding failed or buffer too small");
+  // Paging Priority is optional: it is filled from the PPI only when the
+  // N1N2MessageTransfer that triggered this page carried one. The PPI plays no
+  // part in deciding whether to page; that is decided by the CM state.
+  if (itti_msg->ppi.has_value()) {
+    paging_msg.setPagingPriority(itti_msg->ppi.value());
+  }
+
+  // Encode message
+  uint8_t* buf     = nullptr;
+  int encoded_size = 0;
+  paging_msg.encode2NewBuffer(buf, encoded_size);
+  if ((encoded_size <= 0) || (buf == nullptr)) {
+    Logger::amf_n2().error("Encode PAGING failed (%d)", encoded_size);
+    free(buf);  // free(nullptr) is a no-op
     return;
   }
-  bstring b = blk2bstr(buffer, encoded_size);
 
-  amf_n2_inst->sctp_s_38412.sctp_send_msg(
-      unc->gnb_assoc_id, unc->sctp_stream_send, &b);
+  bstring b = blk2bstr(buf, encoded_size);
+  free(buf);
+
+  // Send Paging message
+  sctp_s_38412.sctp_send_msg(assoc_id, 0, &b);
 
   oai::utils::utils::bdestroy_wrapper(&b);
 }
@@ -883,6 +951,11 @@ void amf_n2::handle_itti_message(
     Logger::amf_n2().debug("5g_s_tmsi present: %s", _5g_s_tmsi);
     init_ue_msg->init_ue_message->get5GSTmsi(
         unc->s_setid, unc->s_pointer, unc->s_tmsi);
+    // Carry the decoded parts with the itti message so that they can be
+    // mirrored onto ue_context, which (unlike unc) survives CM-IDLE.
+    itti_msg->s_setid   = unc->s_setid;
+    itti_msg->s_pointer = unc->s_pointer;
+    itti_msg->s_tmsi    = unc->s_tmsi;
   }
 
   // NAS PDU (Mandatory)
@@ -912,6 +985,7 @@ void amf_n2::handle_itti_message(
   }
 
   itti_msg->gnb_id         = gc->gnb_id;
+  itti_msg->gnb_assoc_id   = init_ue_msg->assoc_id;
   itti_msg->ran_ue_ngap_id = ran_ue_ngap_id;
   itti_msg->amf_ue_ngap_id = INVALID_AMF_UE_NGAP_ID;
 
@@ -1120,7 +1194,8 @@ void amf_n2::handle_itti_message(
     Logger::amf_n2().debug("No IMEISV info available");
   }
 
-  msg->setNasPdu(itti_msg->nas);
+  // NAS-PDU is optional: omit it when there is no N1 message
+  if (blength(itti_msg->nas) > 0) msg->setNasPdu(itti_msg->nas);
 
   if (itti_msg->is_sr or !itti_msg->pdu_sessions.empty()) {
     // Set UE Radio Capability if available
@@ -1386,7 +1461,8 @@ void amf_n2::handle_itti_message(
 
   release_cmd_msg->setAmfUeNgapId(itti_msg->amf_ue_ngap_id);
   release_cmd_msg->setRanUeNgapId(itti_msg->ran_ue_ngap_id);
-  release_cmd_msg->setNasPdu(itti_msg->nas);
+  // NAS-PDU is optional: omit it when there is no N1 message
+  if (blength(itti_msg->nas) > 0) release_cmd_msg->setNasPdu(itti_msg->nas);
 
   std::vector<PDUSessionResourceToReleaseItem_t> list;
   PDUSessionResourceToReleaseItem_t item = {};
@@ -1613,7 +1689,7 @@ void amf_n2::handle_itti_message(
         "); releasing NGAP context after UE Context Release Complete",
         amf_ue_ngap_id);
     remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
-    remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id);
+    remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
     return;
   }
 
@@ -1626,7 +1702,7 @@ void amf_n2::handle_itti_message(
 
   if (unc->release_cause == Ngap_CauseRadioNetwork_successful_handover &&
       itti_msg->assoc_id == unc->release_gnb) {
-    remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id);
+    remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
     unc->release_cause = 0;
     return;
   }
@@ -1653,19 +1729,23 @@ void amf_n2::handle_itti_message(
           ", received amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT ")",
           current_amf_ue_ngap_id, amf_ue_ngap_id);
       remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
-      remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id);
+      remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
+      return;
+    } else if (nc->_5gmm_state == _5GMM_DEREGISTERED) {
+      // Not registered (e.g. Registration Reject sent): there is nothing to
+      // keep for an idle UE, drop the UE context and its statistics entry
+      Logger::amf_n2().debug(
+          "UE (amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+          ") is not registered, removing its UE context",
+          amf_ue_ngap_id);
+      stacs.remove_ue_info(nc);
+      remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
+      remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
+      amf_app_inst->remove_ue_context(amf_ue_ngap_id);
       return;
     } else {
       amf_n1_inst->set_5gcm_state(nc, CM_IDLE);
-      // Start/reset the Mobile Reachable Timer
-      timer_id_t tid = itti_inst->timer_setup(
-          kMobileReachableTimerNoEmergencyServicesMin * 60, 0, TASK_AMF_N1,
-          TASK_AMF_MOBILE_REACHABLE_TIMER_EXPIRE,
-          std::to_string(amf_ue_ngap_id));
-      Logger::amf_n2().startup("Started mobile reachable timer (tid %d)", tid);
-
-      amf_n1_inst->set_mobile_reachable_timer(nc, tid);
-      amf_n1_inst->set_mobile_reachable_timer_timeout(nc, false);
+      start_mobile_reachable_timer(nc, amf_ue_ngap_id);
     }
   } else {
     return;
@@ -1791,7 +1871,7 @@ void amf_n2::handle_itti_message(
   // Remove the UE NGAPcontext only: the N2 signalling connection
   // is gone, but the UE is still registered.
   remove_amf_ue_ngap_id_2_ue_ngap_context(amf_ue_ngap_id);
-  remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id);
+  remove_ran_ue_ngap_id_2_ngap_context(ran_ue_ngap_id, gc->gnb_id, uc);
 
   Logger::amf_n2().debug(
       "Keeping amf_app UE context for amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
@@ -2447,7 +2527,7 @@ void amf_n2::handle_itti_message(
   uc->gnb_id         = gc->gnb_id;
 
   // Remove the old mapping and add the new mapping for the UE context
-  amf_app_inst->unbind_ran_gnb(old_ran, old_gnb);
+  amf_app_inst->unbind_ran_gnb(old_ran, old_gnb, uc);
   amf_app_inst->bind_ran_gnb(uc->ran_ue_ngap_id, uc->gnb_id, uc);
 
   amf_app_inst->set_ue_context(amf_ue_ngap_id, uc);
@@ -2956,8 +3036,9 @@ void amf_n2::set_ran_ue_ngap_id_2_ue_ngap_context(
 
 //------------------------------------------------------------------------------
 void amf_n2::remove_ran_ue_ngap_id_2_ngap_context(
-    uint32_t ran_ue_ngap_id, uint32_t gnb_id) {
-  amf_app_inst->unbind_ran_gnb(ran_ue_ngap_id, gnb_id);
+    uint32_t ran_ue_ngap_id, uint32_t gnb_id,
+    const std::shared_ptr<ue_context>& owner) {
+  amf_app_inst->unbind_ran_gnb(ran_ue_ngap_id, gnb_id, owner);
   {
     std::lock_guard<std::mutex> lock(m_pending_ngap_);
     pending_ngap_by_ran_gnb_.erase(std::make_pair(ran_ue_ngap_id, gnb_id));
@@ -2966,6 +3047,21 @@ void amf_n2::remove_ran_ue_ngap_id_2_ngap_context(
       "Removed UE NGAP <ran,gnb> alias with ran_ue_ngap_id " RAN_UE_NGAP_ID_FMT
       ", gnb_id " GNB_ID_FMT "",
       ran_ue_ngap_id, gnb_id);
+}
+
+//------------------------------------------------------------------------------
+void amf_n2::start_mobile_reachable_timer(
+    std::shared_ptr<nas_context>& nc, const uint64_t& amf_ue_ngap_id) {
+  // Drop any previous timer first, or it stays armed with no owner and still
+  // fires
+  amf_n1_inst->stop_mobile_reachable_timers(nc);
+  timer_id_t tid = itti_inst->timer_setup(
+      kMobileReachableTimerNoEmergencyServicesMin * 60, 0, TASK_AMF_N1,
+      TASK_AMF_MOBILE_REACHABLE_TIMER_EXPIRE, std::to_string(amf_ue_ngap_id));
+  Logger::amf_n2().startup("Started mobile reachable timer (tid %d)", tid);
+
+  amf_n1_inst->set_mobile_reachable_timer(nc, tid);
+  amf_n1_inst->set_mobile_reachable_timer_timeout(nc, false);
 }
 
 //------------------------------------------------------------------------------
@@ -2980,20 +3076,25 @@ void amf_n2::release_ngap_context_only(
         "CM-IDLE.",
         nc->supi.c_str());
     amf_n1_inst->set_5gcm_state(nc, CM_IDLE);
+    // No UE Context Release Complete follows on this path, so start the timer
+    // here, or a UE whose timer was stopped when it came back is never
+    // implicitly deregistered.
+    start_mobile_reachable_timer(nc, amf_ue_ngap_id);
   } else {
     Logger::amf_n2().warn(
         "No nas_context found for amf_ue_ngap_id(" AMF_UE_NGAP_ID_FMT ")",
         amf_ue_ngap_id);
   }
 
-  // CM-IDLE: keep the context and uc->nas_ctx alive so the UE can be re-paged.
-  // Clear ONLY the NGAP sub-context
+  // CM-IDLE transition: UE can be re-paged only because the ue_context, its
+  // nas_ctx, and everything ue_context owns - including the paging identity,
+  // the last-known TAI and the last gNB SCTP association are kept.
   std::shared_ptr<ue_context> uc =
       amf_app_inst->find_ue_by_amf_ue_ngap_id(amf_ue_ngap_id);
   if (uc != nullptr) {
     uc->set_ngap_ctx(nullptr);
   }
-  amf_app_inst->unbind_ran_gnb(ran_ue_ngap_id, gnb_id);
+  amf_app_inst->unbind_ran_gnb(ran_ue_ngap_id, gnb_id, uc);
 
   {
     std::lock_guard<std::mutex> lock(m_pending_ngap_);

@@ -70,8 +70,8 @@ std::string amf_sbi_helper::get_ausf_ue_authentications_uri(
 //------------------------------------------------------------------------------
 std::string amf_sbi_helper::get_lmf_determine_location_uri(
     const nf_addr_t& lmf_addr) {
-  return lmf_addr.uri_root + AmfLocationServiceBase() +
-         AmflocPathDetermineLocation;
+  return lmf_addr.uri_root + LmfLocBase + lmf_addr.api_version +
+         LmfLocDetermineLocation;
 }
 
 //------------------------------------------------------------------------------

@@ -13,10 +13,14 @@
 #include "amf.hpp"
 #include "itti_msg_n2.hpp"
 #include "ngap_app.hpp"
+#include "ue_context.hpp"
 #include "ue_ngap_context.hpp"
 #include "Struct.hpp"
 #include "NgapIeType_anyOf.h"
 #include "N2InformationNotification.h"
+
+// Forward declaration
+class nas_context;
 
 namespace amf_application {
 
@@ -343,10 +347,13 @@ class amf_n2 : public oai::ngap::ngap_app {
    * Remove UE NGAP context associated with a RAN UE NGAP ID
    * @param [uint32_t] ran_ue_ngap_id: RAN UE NGAP ID
    * @param [uint32_t] gnb_id: gNB ID
+   * @param [const std::shared_ptr<ue_context>&] owner: UE context expected to
+   * own the <ran,gnb> key (nullptr: only an expired entry is removed)
    * @return void
    */
   void remove_ran_ue_ngap_id_2_ngap_context(
-      uint32_t ran_ue_ngap_id, uint32_t gnb_id);
+      uint32_t ran_ue_ngap_id, uint32_t gnb_id,
+      const std::shared_ptr<ue_context>& owner);
 
   /*
    * Release only NGAP/N2 context (set CM-IDLE, keep NAS/5GMM state).
@@ -414,6 +421,13 @@ class amf_n2 : public oai::ngap::ngap_app {
       oai::_3gpp::model::N2InformationNotification& n2_info_notification);
 
  private:
+  /*
+   * Start the Mobile Reachable Timer of a UE that enters CM-IDLE, after
+   * dropping any previous one (TS 24.501 §5.3.7)
+   */
+  void start_mobile_reachable_timer(
+      std::shared_ptr<nas_context>& nc, const uint64_t& amf_ue_ngap_id);
+
   // Store the pending UE NGAP context associated with a RAN UE NGAP ID and gNB
   // ID
   std::map<std::pair<uint32_t, uint32_t>, std::shared_ptr<ue_ngap_context>>

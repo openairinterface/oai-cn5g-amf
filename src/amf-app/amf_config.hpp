@@ -32,6 +32,8 @@ constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_NSSF       = "enable_nssf";
 constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_NSSF_LABEL = "Enable NSSF";
 constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_PCF        = "enable_pcf";
 constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_PCF_LABEL  = "Enable PCF";
+constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_LMF        = "enable_lmf";
+constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_LMF_LABEL  = "Enable LMF";
 constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_ADVANCED_FEATURES =
     "enable_advanced_features";
 constexpr auto AMF_CONFIG_SUPPORT_FEATURES_ENABLE_ADVANCED_FEATURES_LABEL =
@@ -170,6 +172,7 @@ class amf_support_features : public config_type {
   option_config_value m_enable_advanced_features{};
   option_config_value m_enable_nssf{};
   option_config_value m_enable_pcf{};
+  option_config_value m_enable_lmf{};
   option_config_value
       m_enable_access_and_mobility_subscription_data_retrieval{};
   option_config_value m_enable_am_policy_association{};
@@ -190,6 +193,7 @@ class amf_support_features : public config_type {
   [[nodiscard]] bool get_option_enable_advanced_features() const;
   [[nodiscard]] bool get_option_enable_nssf() const;
   [[nodiscard]] bool get_option_enable_pcf() const;
+  [[nodiscard]] bool get_option_enable_lmf() const;
   [[nodiscard]] bool
   get_option_enable_access_and_mobility_subscription_data_retrieval() const;
   [[nodiscard]] bool get_option_enable_am_policy_association() const;

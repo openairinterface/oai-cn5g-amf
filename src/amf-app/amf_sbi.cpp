@@ -831,9 +831,8 @@ void amf_sbi::handle_pdu_session_initial_request(
 //------------------------------------------------------------------------------
 void amf_sbi::handle_itti_message(
     itti_nsmf_pdusession_release_sm_context& itti_msg) {
-  std::shared_ptr<pdu_session_context> psc = {};
-  if (!amf_app_inst->get_pdu_session_context(
-          itti_msg.supi, itti_msg.pdu_session_id, psc)) {
+  std::shared_ptr<pdu_session_context> psc = itti_msg.psc;
+  if (!psc) {
     Logger::amf_sbi().error(
         "Could not find PDU Session Context (SUPI %s, PDU Session ID %d), "
         "cannot send Nsmf_PDUSession_ReleaseSMContext to SMF",
@@ -1875,14 +1874,16 @@ bool amf_sbi::discover_smf(
           if (instance_json["nfServices"].size() > 0) {
             nlohmann::json nf_service = instance_json["nfServices"].at(0);
             // Can check services provided by SMF e.g., SMF PDU session
-            if (nf_service.find("ipEndPoints") != nf_service.end()) {
+            if (nf_service.find("ipEndPoints") != nf_service.end() &&
+                nf_service["ipEndPoints"].size() > 0) {
               nlohmann::json nf_ip_endpoint = nf_service["ipEndPoints"].at(0);
               if (nf_ip_endpoint.find("port") != nf_ip_endpoint.end()) {
                 smf_port = nf_ip_endpoint["port"].get<int>();
               }
             }
 
-            if (nf_service.find("versions") != nf_service.end()) {
+            if (nf_service.find("versions") != nf_service.end() &&
+                nf_service["versions"].size() > 0) {
               nlohmann::json nf_version = nf_service["versions"].at(0);
               if (nf_version.find("apiVersionInUri") != nf_version.end()) {
                 smf_api_version =
@@ -1949,13 +1950,12 @@ bool amf_sbi::send_http_request(
   bstring n2sm_hex                = nullptr;
 
   if (http_response.body.size() > 0) {
-    if (!parser.parse(http_response.body)) {
+    if (!parser.parse(http_response.body) ||
+        !parser.get(oai::utils::JSON_CONTENT_ID_MIME, json_data_response)) {
       json_data_response = http_response.body;
-    } else {
-      parser.get(oai::utils::JSON_CONTENT_ID_MIME, json_data_response);
-      parser.get(oai::utils::N1_SM_CONTENT_ID, n1sm);
-      parser.get(oai::utils::N2_SM_CONTENT_ID, n2sm);
     }
+    parser.get(oai::utils::N1_SM_CONTENT_ID, n1sm);
+    parser.get(oai::utils::N2_SM_CONTENT_ID, n2sm);
   }
 
   Logger::amf_sbi().info("JSON part %s", json_data_response.c_str());
@@ -2169,6 +2169,8 @@ bool amf_sbi::send_http_request(
     return false;
   }
 
+  response_code = http_response.status_code;
+
   std::string json_data_response = {};
   std::string n1sm               = {};
   std::string n2sm               = {};
@@ -2210,6 +2212,9 @@ bool amf_sbi::send_http_request(
     // TODO:
 
   } else {  // Response with success code
+    // Nothing to parse, e.g., 204 No Content
+    if (http_response.body.empty()) return true;
+
     try {
       response_data = nlohmann::json::parse(json_data_response);
     } catch (nlohmann::json::exception& e) {

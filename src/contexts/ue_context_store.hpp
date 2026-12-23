@@ -65,6 +65,8 @@ class ue_context_store {
 
   // Find by SUPI. Returns nullptr if absent or expired
   std::shared_ptr<ue_context> find_by_supi(const std::string& supi) const {
+    // An empty SUPI means "identity not known yet": it must never match
+    if (supi.empty()) return nullptr;
     {
       std::shared_lock lock(m_);
       auto it = by_supi_.find(supi);
@@ -92,13 +94,20 @@ class ue_context_store {
   // owner).
   void bind_supi(
       const std::string& supi, const std::shared_ptr<ue_context>& uc) {
+    // Never index a UE under an empty SUPI: every UE whose identity is not
+    // known yet would share that key, and a later lookup would return
+    // another UE's context (and its PDU sessions)
+    if (supi.empty()) return;
     std::unique_lock lock(m_);
     by_supi_[supi] = uc;
   }
 
-  void unbind_supi(const std::string& supi) {
+  // Erase the by-SUPI key only if it still refers to owner (see
+  // erase_if_owned)
+  void unbind_supi(
+      const std::string& supi, const std::shared_ptr<ue_context>& owner) {
     std::unique_lock lock(m_);
-    by_supi_.erase(supi);
+    erase_if_owned(by_supi_, supi, owner.get());
   }
 
   // ---- Secondary index: by GUTI ---------------------------------------------
@@ -129,21 +138,26 @@ class ue_context_store {
   }
 
   // Insert/update the by-GUTI index (stores a weak reference to the owner).
-  // Erases the context's previously-bound GUTI (uc->guti) before setting the
-  // new key, so a GUTI realloc cannot leave a stale entry pointing at this
-  // context.
+  // Erases the context's previously-bound GUTI (uc->guti) if it differs from
+  // the new key, so call this BEFORE uc->set_guti() on a GUTI reallocation.
   void bind_guti(
       const std::string& guti, const std::shared_ptr<ue_context>& uc) {
     std::unique_lock lock(m_);
-    if (uc && !uc->guti.empty() && uc->guti != guti) {
-      by_guti_.erase(uc->guti);
+    if (uc) {
+      const std::string previous = uc->get_guti();
+      if (!previous.empty() && previous != guti) {
+        erase_if_owned(by_guti_, previous, uc.get());
+      }
     }
     by_guti_[guti] = uc;
   }
 
-  void unbind_guti(const std::string& guti) {
+  // Erase the by-GUTI key only if it still refers to owner (see
+  // erase_if_owned)
+  void unbind_guti(
+      const std::string& guti, const std::shared_ptr<ue_context>& owner) {
     std::unique_lock lock(m_);
-    by_guti_.erase(guti);
+    erase_if_owned(by_guti_, guti, owner.get());
   }
 
   // ---- Secondary index: by <ran_ue_ngap_id, gnb_id> -------------------------
@@ -183,9 +197,15 @@ class ue_context_store {
     by_ran_gnb_[ran_gnb_key_t{ran_ue_ngap_id, gnb_id}] = uc;
   }
 
-  void unbind_ran_gnb(uint32_t ran_ue_ngap_id, uint32_t gnb_id) {
+  // Erase the by-<ran,gnb> key only if it still refers to owner (see
+  // erase_if_owned). RAN UE NGAP IDs are reused, e.g. after a gNB restart, so
+  // the key may already belong to another UE.
+  void unbind_ran_gnb(
+      uint32_t ran_ue_ngap_id, uint32_t gnb_id,
+      const std::shared_ptr<ue_context>& owner) {
     std::unique_lock lock(m_);
-    by_ran_gnb_.erase(ran_gnb_key_t{ran_ue_ngap_id, gnb_id});
+    erase_if_owned(
+        by_ran_gnb_, ran_gnb_key_t{ran_ue_ngap_id, gnb_id}, owner.get());
   }
 
   // ---- Others ----------------------------------------------------------
@@ -245,18 +265,37 @@ class ue_context_store {
     std::shared_ptr<ue_context> uc = it->second;
     by_amf_id_.erase(it);
     if (uc) {
+      // The keys may already be rebound to a newer context (e.g. SUPI after a
+      // re-registration), only erase the ones still pointing to this one
       if (!uc->supi.empty()) {
-        by_supi_.erase(uc->supi);
+        erase_if_owned(by_supi_, uc->supi, uc.get());
       }
-      if (!uc->guti.empty()) {
-        by_guti_.erase(uc->guti);
+      const std::string bound_guti = uc->get_guti();
+      if (!bound_guti.empty()) {
+        erase_if_owned(by_guti_, bound_guti, uc.get());
       }
-      by_ran_gnb_.erase(ran_gnb_key_t{uc->ran_ue_ngap_id, uc->gnb_id});
+      erase_if_owned(
+          by_ran_gnb_, ran_gnb_key_t{uc->ran_ue_ngap_id, uc->gnb_id}, uc.get());
     }
     return true;
   }
 
  private:
+  // Erase index[key] if it refers to owner or has expired. A null owner only
+  // erases an expired entry. Caller must hold m_ exclusively.
+  template<typename Index, typename Key>
+  static void erase_if_owned(
+      Index& index, const Key& key, const ue_context* owner) {
+    auto it = index.find(key);
+    if (it == index.end()) {
+      return;
+    }
+    auto current = it->second.lock();
+    if (!current || current.get() == owner) {
+      index.erase(it);
+    }
+  }
+
   // primary index, keyed by amf_ue_ngap_id.
   std::map<uint64_t, std::shared_ptr<ue_context>> by_amf_id_;
   // Secondary indexes hold weak references to the object; they expire

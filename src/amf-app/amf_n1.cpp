@@ -226,11 +226,15 @@ void amf_n1::handle_itti_message(itti_downlink_nas_transfer& itti_msg) {
     return;
   }
 
+  // An N2-only transfer (e.g. the buffered payload of a page) has no N1
+  // message: send no NAS-PDU rather than a security header around nothing
   bstring protected_nas = nullptr;
-  encode_nas_message_protected(
-      nc->security_ctx.value(), false, kIntegrityProtectedAndCiphered,
-      NAS_MESSAGE_DOWNLINK, (uint8_t*) bdata(itti_msg.dl_nas),
-      blength(itti_msg.dl_nas), protected_nas);
+  if (blength(itti_msg.dl_nas) > 0) {
+    encode_nas_message_protected(
+        nc->security_ctx.value(), false, kIntegrityProtectedAndCiphered,
+        NAS_MESSAGE_DOWNLINK, (uint8_t*) bdata(itti_msg.dl_nas),
+        blength(itti_msg.dl_nas), protected_nas);
+  }
 
   if (itti_msg.is_n2sm_set) {
     // PDU Session Resource Release Command
@@ -317,6 +321,7 @@ void amf_n1::handle_itti_message(itti_downlink_nas_transfer& itti_msg) {
                            (nc->security_ctx.value().ul_count.overflow << 8);
         Authentication_5gaka::derive_kgnb(
             ulcount, KAccessType3gppAccess, kamf, kgnb);
+        nc->set_kgnb(kgnb);
         oai::utils::output_wrapper::print_buffer(
             "amf_n1", "Kamf", kamf, AUTH_VECTOR_LENGTH_OCTETS);
 
@@ -476,6 +481,13 @@ void amf_n1::handle_itti_message(itti_uplink_nas_data_ind& nas_data_ind) {
   // Full 24-bit estimated uplink NAS COUNT
   uint32_t ulCount = 0;
 
+  // Set below ONLY where verify_and_decipher_uplink_nas() returned true, i.e.
+  // where the MAC was actually checked against the UE's NAS security context.
+  // It stays false for a plaintext message and for a failed-MAC message that
+  // is re-admitted as cleartext under the TS 24.501 section 4.4.4.3
+  // allow-list, neither of which proves anything about who sent it.
+  bool integrity_verified = false;
+
   // Uplink NAS receive-path security state machine.
   switch (security_header_type) {
     case kPlain5gsMessage: {
@@ -538,6 +550,9 @@ void amf_n1::handle_itti_message(itti_uplink_nas_data_ind& nas_data_ind) {
           oai::utils::utils::bdestroy_wrapper(&received_nas_msg);
           return;
         }
+      } else {
+        // The MAC was verified and the replay guard passed.
+        integrity_verified = true;
       }
     } break;
 
@@ -574,7 +589,8 @@ void amf_n1::handle_itti_message(itti_uplink_nas_data_ind& nas_data_ind) {
     oai::utils::utils::bdestroy_wrapper(&received_nas_msg);
     nas_signalling_establishment_request_handle(
         security_header_type, nc, nas_data_ind.ran_ue_ngap_id,
-        nas_data_ind.amf_ue_ngap_id, decoded_plain_msg, snn, ulCount);
+        nas_data_ind.amf_ue_ngap_id, decoded_plain_msg, snn, ulCount,
+        integrity_verified);
   } else {
     Logger::amf_n1().debug("Received Uplink NAS message...");
     oai::utils::utils::bdestroy_wrapper(&received_nas_msg);
@@ -697,6 +713,8 @@ bool amf_n1::verify_and_decipher_uplink_nas(
           "Dropping uplink NAS message: null integrity (5G-IA0) not permitted "
           "for a normal use-case");
       // TODO: return false;
+      // a 5G-IA0 (null-integrity) UE - which TS 33.501 section 5.5.2 permits
+      // for emergency sessions - never sets `integrity_verified`.
     }
 
     case nas_integrity_result::error:
@@ -745,7 +763,7 @@ bool amf_n1::verify_and_decipher_uplink_nas(
 void amf_n1::nas_signalling_establishment_request_handle(
     uint8_t security_header_type, std::shared_ptr<nas_context> nc,
     uint32_t ran_ue_ngap_id, uint64_t amf_ue_ngap_id, bstring plain_msg,
-    std::string snn, uint32_t ulCount) {
+    std::string snn, uint32_t ulCount, bool integrity_verified) {
   // Create NAS Context, or Update if existed
   if (!nc) {
     Logger::amf_n1().debug(
@@ -781,22 +799,74 @@ void amf_n1::nas_signalling_establishment_request_handle(
         "Existing nas_context with amf_ue_ngap_id (" AMF_UE_NGAP_ID_FMT ")",
         amf_ue_ngap_id);
     set_amf_ue_ngap_id_2_nas_context(amf_ue_ngap_id, nc);
+    // A NAS signalling connection is established for a UE that may be
+    // CM-IDLE with running timers (any registration type, Service Request)
+    stop_mobile_reachable_timers(nc);
+    // The N2 connection for this UE now exists: CM-IDLE -> CM-CONNECTED
+    // (TS 23.501 section 5.3.3.2.2). Without this, a UE returning from
+    // CM-IDLE stays CM-IDLE in the AMF, and a later N1N2MessageTransfer is
+    // buffered and paged instead of being delivered.
+    cm_state_t cm_state = CM_CONNECTED;
+    get_5gcm_state(nc, cm_state);
+    if (cm_state != CM_CONNECTED) {
+      set_5gcm_state(nc, CM_CONNECTED);
+      if (!nc->supi.empty()) {
+        Logger::amf_n1().debug(
+            "Signal the UE Reachability Status Event notification for SUPI %s",
+            nc->supi.c_str());
+        event_sub.ue_reachability_status(nc->supi, CM_CONNECTED);
+      }
+    }
   }
 
   uint8_t message_type =
       get_nas_message_type((uint8_t*) bdata(plain_msg), blength(plain_msg));
   Logger::amf_n1().debug("NAS message type 0x%x", message_type);
 
+  // Get UE context
+  const std::shared_ptr<ue_context> uc =
+      amf_app_inst->find_ue_by_amf_ue_ngap_id(amf_ue_ngap_id);
+
   uint8_t cause = k5gmmCauseProtocolErrorUnspecified;
   switch (message_type) {
     case kRegistrationRequest: {
       Logger::amf_n1().debug(
           "Received Registration Request message, handling...");
+      // A UE that already has a NAS security context puts the IEs that must
+      // not be sent in clear into the NAS message container IE of this initial
+      // Registration Request, and ciphers that container (TS 24.501 section
+      // 4.4.6). The AMF can decipher it only if it has just verified the
+      // integrity of this message with that same security context.
+      const bool is_nas_message_container_ciphered = integrity_verified;
       if (!registration_request_handle(
-              nc, ran_ue_ngap_id, amf_ue_ngap_id, snn, plain_msg, cause)) {
+              nc, ran_ue_ngap_id, amf_ue_ngap_id, snn, plain_msg,
+              is_nas_message_container_ciphered, cause)) {
         // Send Registration Reject with appropriate cause
         send_registration_reject_msg(ran_ue_ngap_id, amf_ue_ngap_id, cause);
         nas_procedure_manager_.complete_specific_procedure(*nc);
+      } else if (integrity_verified) {
+        // A mobility or periodic registration is an allowed paging response,
+        // TS 24.501 section 5.6.2.2.1. The Registration Accept is
+        // already on its way, so the gNB will have a UE context by the time
+        // the buffered payload gets there.
+        //
+        // Gated on integrity_verified because registration_request_handle()
+        // returning true means only "a registration procedure was started or
+        // accepted": it is also true for a plaintext REGISTRATION REQUEST
+        // carrying an observed 5G-GUTI, and true after nothing more than an
+        // Identity Request or an Authentication Request has been sent. Only a
+        // verified message proves the sender owns the NAS security context,
+        // and only then is the Registration Accept really on its way.
+        complete_paging_if_any(uc, true);
+      } else {
+        // Deliberately leave the transaction at kInProgress and the buffer
+        // intact: the window timer still owns it and will reclaim it, and a
+        // genuine, integrity-protected response can still complete it.
+        Logger::amf_n1().warn(
+            "Registration Request for amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+            " was not integrity-verified: not treating it as a paging "
+            "response; any paging transaction is left running",
+            amf_ue_ngap_id);
       }
     } break;
 
@@ -819,6 +889,9 @@ void amf_n1::nas_signalling_establishment_request_handle(
         // Send Service Reject with appropriate cause
         send_service_reject(nc, cause);
         nas_procedure_manager_.complete_specific_procedure(*nc);
+      } else {
+        // The canonical paging response, TS 24.501 section 5.6.2.2.1.
+        complete_paging_if_any(uc, true);
       }
     } break;
 
@@ -829,12 +902,153 @@ void amf_n1::nas_signalling_establishment_request_handle(
       if (!ue_initiate_de_registration_handle(
               ran_ue_ngap_id, amf_ue_ngap_id, plain_msg, cause)) {
         if (nc) nas_procedure_manager_.complete_specific_procedure(*nc);
+      } else if (integrity_verified) {
+        // The UE answered by leaving. This TERMINATES the transaction and
+        // DROPS the buffer - there is nothing left to deliver the payload to.
+        //
+        // Gated on integrity_verified because
+        // ue_initiate_de_registration_handle() performs no integrity check of
+        // its own, so without this test an
+        // unauthenticated plaintext DEREGISTRATION REQUEST quoting an observed
+        // 5G-GUTI would destroy another UE's buffered payload.
+        //
+        // this is necessarily a NO-OP: the handler above has
+        // exactly one `return true`, placed after its reclamation point, so
+        // the transaction is already kIdle by the time control gets here and
+        // begin_paging_response() returns false. It is kept, and kept gated,
+        // as a backstop: this arm still terminate the transaction for a
+        // VERIFIED de-registration, and it keeps
+        // complete_paging_if_any()'s "integrity-verified caller" precondition
+        // true at every one of its call sites.
+        complete_paging_if_any(uc, false);
+      } else {
+        // NOT a paging response: nothing here proves who sent the message, so
+        // the buffered payload is not delivered and the transaction is not
+        // completed on the sender's behalf.
+        Logger::amf_n1().warn(
+            "De-registration Request for amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+            " was not integrity-verified: not treating it as a paging "
+            "response. The de-registration has already torn the NAS context "
+            "down, so the transaction can neither be answered nor reclaimed "
+            "later; it was abandoned and any buffered payload dropped at the "
+            "teardown itself",
+            amf_ue_ngap_id);
+        abandon_paging_transaction(
+            uc,
+            "an unverified de-registration tore the UE context down "
+            "before the page could be answered");
       }
     } break;
 
     default:
       Logger::amf_n1().error("No handler for NAS message 0x%x", message_type);
   }
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::complete_paging_if_any(
+    const std::shared_ptr<ue_context>& uc, bool deliver) {
+  if (uc == nullptr) return;
+
+  std::string guti_key    = {};
+  uint32_t epoch          = 0;
+  timer_id_t window_timer = ITTI_INVALID_TIMER_ID;
+  // `live` and `expired` own every record they are handed. Whatever happens
+  // below, their destructors free the bstrings still in them exactly once.
+  std::vector<buffered_n1n2_t> live    = {};
+  std::vector<buffered_n1n2_t> expired = {};
+
+  if (!uc->begin_paging_response(guti_key, epoch, window_timer, live, expired))
+    return;
+
+  Logger::amf_n1().info(
+      "SUPI %s answered paging transaction %u (GUTI %s)", uc->supi.c_str(),
+      epoch, guti_key.c_str());
+
+  if (window_timer != ITTI_INVALID_TIMER_ID) {
+    itti_inst->timer_remove(window_timer);
+  }
+
+  amf_app::log_dropped_payloads(
+      Logger::amf_n1(), guti_key,
+      "the record had outlived its TTL by the time the UE answered", expired);
+
+  if (!deliver) {
+    amf_app::log_dropped_payloads(
+        Logger::amf_n1(), guti_key,
+        "the UE answered the page by de-registering", live);
+  } else if (live.empty()) {
+    // Nothing is left to deliver, and nothing to free. This is a normal
+    // outcome, not an error. It happens when:
+    //  - the UE answered late: the supervision window had already expired and
+    //    reclaimed the buffer, or a de-registration had drained it;
+    //  - the Service Request that answered the page has already used the
+    //    buffered N2 SM information to set up its PDU sessions.
+    Logger::amf_n1().info(
+        "Nothing left to deliver to SUPI %s: the buffer of paging transaction "
+        "%u (GUTI %s) was already reclaimed, or used by the Service Request "
+        "that answered the page",
+        uc->supi.c_str(), epoch, guti_key.c_str());
+  } else {
+    // Hand the payloads to TASK_AMF_APP, which owns the one delivery path
+    // (amf_app::send_dl_n1n2) that an already-CM-CONNECTED UE also takes.
+    auto delivery = std::make_shared<itti_paging_payload_delivery>(
+        TASK_AMF_N1, TASK_AMF_APP);
+    delivery->supi           = uc->supi;
+    delivery->amf_ue_ngap_id = uc->amf_ue_ngap_id;
+    delivery->ran_ue_ngap_id = uc->ran_ue_ngap_id;
+
+    const size_t delivered = live.size();
+    // Ownership moves record by record into the message.
+    delivery->payloads = std::move(live);
+    live.clear();
+
+    int ret = itti_inst->send_msg(delivery);
+    if (0 != ret) {
+      Logger::amf_n1().error(
+          "Could not send ITTI message %s to task TASK_AMF_APP; dropping %zu "
+          "buffered downlink N1/N2 payload(s) for SUPI %s",
+          delivery->get_msg_name(), delivered, uc->supi.c_str());
+    } else {
+      Logger::amf_n1().debug(
+          "Handed %zu buffered downlink N1/N2 payload(s) of paging transaction "
+          "%u to TASK_AMF_APP for SUPI %s",
+          delivered, epoch, uc->supi.c_str());
+    }
+  }
+
+  // The transaction is over: kResponded -> kIdle, so the UE can be paged
+  // again. Conditional on the epoch: a newer transaction may have been opened
+  // meanwhile and must not be cleared.
+  (void) uc->end_paging_response(epoch);
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::abandon_paging_transaction(
+    const std::shared_ptr<ue_context>& uc, const char* reason) {
+  if (uc == nullptr) return;
+
+  // Read the window timer BEFORE clear_paging_state() zeroes the field.
+  const timer_id_t window_timer = uc->get_paging_window_timer();
+
+  (void) uc->clear_paging_state(0);
+
+  // `live` and `expired` own every record they are handed. Their destructors,
+  // at the end of this function and with no lock held, are the single free
+  // point. take_pending_payloads() takes m_paging_ itself and has released it
+  // by the time it returns, so nothing below runs under a lock.
+  std::vector<buffered_n1n2_t> live    = {};
+  std::vector<buffered_n1n2_t> expired = {};
+  uc->take_pending_payloads(live, expired);
+
+  if (window_timer != ITTI_INVALID_TIMER_ID) {
+    itti_inst->timer_remove(window_timer);
+  }
+
+  const std::string guti_key = uc->get_guti();
+  amf_app::log_dropped_payloads(Logger::amf_n1(), guti_key, reason, live);
+  amf_app::log_dropped_payloads(
+      Logger::amf_n1(), guti_key, "record expired", expired);
 }
 
 //------------------------------------------------------------------------------
@@ -963,8 +1177,13 @@ void amf_n1::uplink_nas_msg_handle(
             amf_conv::get_serving_network_name(plmn.mnc, plmn.mcc);
         Logger::amf_n1().debug("Serving network name %s", snn.c_str());
         if (get_nas_ctx_by_amf_ue_id(amf_ue_ngap_id, nc)) {
+          // This Registration Request is not an initial NAS message: the UE
+          // ciphered the whole message, so its NAS message container is not
+          // ciphered a second time
+          const bool is_nas_message_container_ciphered = false;
           if (!registration_request_handle(
-                  nc, ran_ue_ngap_id, amf_ue_ngap_id, snn, plain_msg, cause)) {
+                  nc, ran_ue_ngap_id, amf_ue_ngap_id, snn, plain_msg,
+                  is_nas_message_container_ciphered, cause)) {
             // Send Registration Reject with appropriate cause
             send_registration_reject_msg(ran_ue_ngap_id, amf_ue_ngap_id, cause);
             nas_procedure_manager_.complete_specific_procedure(*nc);
@@ -1146,7 +1365,12 @@ bool amf_n1::identity_response_handle(
     // event_sub.ue_registration_state(supi, _5GMM_COMMON_PROCEDURE_INITIATED,
     // 1);
     // TODO: Trigger UE Location Report
-    return run_registration_procedure(nc, cause);
+    if (!run_registration_procedure(nc, cause)) {
+      // e.g. AUSF could not authenticate the SUCI: reject, don't leave the
+      // UE hanging in COMMON-PROCEDURE-INITIATED
+      send_registration_reject_msg(ran_ue_ngap_id, amf_ue_ngap_id, cause);
+      return false;
+    }
   }
 
   return true;
@@ -1206,6 +1430,9 @@ bool amf_n1::service_request_handle(
 
   // Otherwise, continue to process Service Request message
   set_amf_ue_ngap_id_2_nas_context(amf_ue_ngap_id, nc);
+  // The UE is reachable again: without this it is implicitly deregistered
+  // ~2 x 58 min later (TS 24.501 5.3.7).
+  stop_mobile_reachable_timers(nc);
 
   if (!nc->security_ctx.has_value()) {
     Logger::amf_n1().error("No Security Context found");
@@ -1238,14 +1465,21 @@ bool amf_n1::service_request_handle(
     // Get Uplink Data Status/PDU Session Status from NAS Message Container if
     // available
 
+    bstring container = nullptr;
     bstring plain_msg = nullptr;
-    if (service_request->GetNasMessageContainer(plain_msg)) {
-      if (blength(plain_msg) < kNasMessageMinLength) {
-        Logger::amf_n1().debug("NAS message is too short!");
+    if (service_request->GetNasMessageContainer(container)) {
+      if (!decipher_nas_message_container(
+              nc->security_ctx.value(), container, plain_msg) or
+          (blength(plain_msg) < kNasMessageMinLength)) {
+        Logger::amf_n1().debug(
+            "Cannot decipher the NAS Message Container, or the NAS message is "
+            "too short!");
+        oai::utils::utils::bdestroy_wrapper(&container);
         oai::utils::utils::bdestroy_wrapper(&plain_msg);
         cause = k5gmmCauseSemanticallyIncorrect;
         return false;
       }
+      oai::utils::utils::bdestroy_wrapper(&container);
 
       uint8_t message_type =
           get_nas_message_type((uint8_t*) bdata(plain_msg), blength(plain_msg));
@@ -1292,12 +1526,16 @@ bool amf_n1::service_request_handle(
           Logger::nas_mm().error(
               "NAS Message Container, unknown NAS message 0x%x", message_type);
       }
+      oai::utils::utils::bdestroy_wrapper(&plain_msg);
     }
   }
 
   uint16_t pdu_session_status = 0x0000;
   if (pdu_session_status_opt.has_value())
     pdu_session_status = pdu_session_status_opt.value();
+
+  // TS 24.501 §5.6.1.4.1
+  release_pdu_sessions_inactive_in_ue(uc, pdu_session_status_opt, false);
 
   uint16_t uplink_data_status = 0x0000;
   if (uplink_data_status_opt.has_value())
@@ -1522,6 +1760,9 @@ bool amf_n1::service_request_handle(
 
   // Otherwise, continue to process Service Request message
   set_amf_ue_ngap_id_2_nas_context(amf_ue_ngap_id, nc);
+  // The UE is reachable again: without this it is implicitly deregistered
+  // ~2 x 58 min later (TS 24.501 5.3.7).
+  stop_mobile_reachable_timers(nc);
 
   if (!nc->security_ctx.has_value()) {
     Logger::amf_n1().error("No Security Context found");
@@ -1608,14 +1849,21 @@ bool amf_n1::service_request_handle(
       !pdu_session_status_opt.has_value()) {
     // Get Uplink Data Status/PDU Session Status from NAS Message Container if
     // available
+    bstring container = nullptr;
     bstring plain_msg = nullptr;
-    if (service_request->GetNasMessageContainer(plain_msg)) {
-      if (blength(plain_msg) < kNasMessageMinLength) {
-        Logger::amf_n1().debug("NAS message is too short!");
+    if (service_request->GetNasMessageContainer(container)) {
+      if (!decipher_nas_message_container(
+              nc->security_ctx.value(), container, plain_msg) or
+          (blength(plain_msg) < kNasMessageMinLength)) {
+        Logger::amf_n1().debug(
+            "Cannot decipher the NAS Message Container, or the NAS message is "
+            "too short!");
+        oai::utils::utils::bdestroy_wrapper(&container);
         oai::utils::utils::bdestroy_wrapper(&plain_msg);
         cause = k5gmmCauseSemanticallyIncorrect;
         return false;
       }
+      oai::utils::utils::bdestroy_wrapper(&container);
 
       uint8_t message_type =
           get_nas_message_type((uint8_t*) bdata(plain_msg), blength(plain_msg));
@@ -1665,12 +1913,16 @@ bool amf_n1::service_request_handle(
           Logger::nas_mm().error(
               "NAS Message Container, unknown NAS message 0x%x", message_type);
       }
+      oai::utils::utils::bdestroy_wrapper(&plain_msg);
     }
   }
 
   uint16_t pdu_session_status = 0x0000;
   if (pdu_session_status_opt.has_value())
     pdu_session_status = pdu_session_status_opt.value();
+
+  // TS 24.501 §5.6.1.4.1
+  release_pdu_sessions_inactive_in_ue(uc, pdu_session_status_opt, false);
 
   uint16_t uplink_data_status = 0x0000;
   if (uplink_data_status_opt.has_value())
@@ -1727,6 +1979,7 @@ bool amf_n1::service_request_handle(
                        (nc->security_ctx.value().ul_count.overflow << 8);
     Authentication_5gaka::derive_kgnb(
         ulcount, KAccessType3gppAccess, kamf, kgnb);
+    nc->set_kgnb(kgnb);
     oai::utils::output_wrapper::print_buffer(
         "amf_n1", "Kamf", kamf, AUTH_VECTOR_LENGTH_OCTETS);
 
@@ -1763,6 +2016,30 @@ bool amf_n1::service_request_handle(
               nc->supi, pdu_session_id, psc)) {
         Logger::amf_n1().warn(
             "No PDU Session Context with PDU Session ID %d", pdu_session_id);
+      }
+
+      // Verify whether the Service Request is the answer to a page for this PDU
+      // session. If so, the SMF has already sent the N2 SM information to set
+      // the PDU session up, with the N1N2 message transfer that triggered the
+      // page, and the AMF kept it in the paging buffer. Send it now, in this
+      // Initial Context Setup Request. Asking the SMF to activate the user
+      // plane again and then also delivering the buffered copy would set up the
+      // same PDU session twice.
+      buffered_n1n2_t buffered_setup = {};
+      const bool is_answer_to_page =
+          uc->take_pending_pdu_session_resource_setup(
+              pdu_session_id, buffered_setup);
+      if (is_answer_to_page) {
+        Logger::amf_n1().info(
+            "PDU Session ID %d is set up with the N2 SM information buffered "
+            "for the page",
+            pdu_session_id);
+        pdu_session_info_t item = {};
+        item.n2sm               = bstrcpy(buffered_setup.n2sm);
+        item.is_n2sm_available  = true;
+        itti_msg->pdu_sessions.insert(
+            std::pair<uint8_t, pdu_session_info_t>(pdu_session_id, item));
+        continue;
       }
 
       if (psc and
@@ -1830,6 +2107,7 @@ bool amf_n1::service_request_handle(
         "amf_n1", "Kamf", kamf, AUTH_VECTOR_LENGTH_OCTETS);
     Authentication_5gaka::derive_kgnb(
         ulcount, KAccessType3gppAccess, kamf, kgnb);
+    nc->set_kgnb(kgnb);
 
     itti_msg->ran_ue_ngap_id = ran_ue_ngap_id;
     itti_msg->amf_ue_ngap_id = amf_ue_ngap_id;
@@ -1928,7 +2206,7 @@ bool amf_n1::send_service_reject(
 bool amf_n1::registration_request_handle(
     std::shared_ptr<nas_context>& nc, const uint32_t ran_ue_ngap_id,
     const uint64_t amf_ue_ngap_id, const std::string& snn, bstring reg,
-    uint8_t& cause) {
+    bool is_nas_message_container_ciphered, uint8_t& cause) {
   // Decode Registration Request message
   auto registration_request = std::make_unique<RegistrationRequest>();
   int decoded_size =
@@ -2034,11 +2312,8 @@ bool amf_n1::registration_request_handle(
         // Update UE context
         uc->supi = nc->supi;
 
-        // Try to find old nas_context and release
-        std::shared_ptr<nas_context> old_nc = {};
-        if (supi_2_nas_context(nc->supi, old_nc)) {
-          old_nc.reset();
-        }
+        // A context left over from a previous registration with this SUPI is
+        // retired once the UE is authenticated (Security Mode Complete)
 
         // Associate SUPI with Nas context
         set_supi_2_nas_context(nc->supi, nc);
@@ -2188,12 +2463,13 @@ bool amf_n1::registration_request_handle(
   nc->amf_ue_ngap_id  = amf_ue_ngap_id;
   nc->serving_network = snn;
 
-  // Update statistics
+  // Update statistics. Keep the current 5GMM state: the UE is not registered
+  // until the state machine moves it there (it also sends the event
+  // notification), so a UE that fails authentication must not show REGISTERED.
   if (uc) {
-    // Update 5GMM state
     ue_info_t ue_item;
     ue_item.cm_status       = CM_CONNECTED;
-    ue_item.register_status = _5GMM_REGISTERED;
+    ue_item.register_status = nc->_5gmm_state;
     ue_item.ranid           = ran_ue_ngap_id;
     ue_item.amfid           = amf_ue_ngap_id;
     ue_item.imsi            = nc->imsi;
@@ -2205,9 +2481,6 @@ bool amf_n1::registration_request_handle(
 
     stacs.update_ue_info(ue_item);
     stacs.display();
-
-    event_sub.ue_registration_state(
-        nc->supi, _5GMM_REGISTERED, ran_ue_ngap_id, amf_ue_ngap_id);
   }
 
   if (nc->security_ctx.has_value())
@@ -2303,6 +2576,31 @@ bool amf_n1::registration_request_handle(
   bool is_messagecontainer =
       registration_request->GetNasMessageContainer(nas_msg);
 
+  // The NAS message container holds a copy of the whole Registration Request,
+  // including the IEs that are not sent in clear. When it is ciphered,
+  // decipher it first; nas_msg then holds the plain Registration Request.
+  if (is_messagecontainer and is_nas_message_container_ciphered) {
+    bstring deciphered_msg = nullptr;
+    bool is_deciphered     = false;
+    if (nc->security_ctx.has_value()) {
+      is_deciphered = decipher_nas_message_container(
+          nc->security_ctx.value(), nas_msg, deciphered_msg);
+    }
+    // The ciphered copy is not needed any more
+    oai::utils::utils::bdestroy_wrapper(&nas_msg);
+
+    if (is_deciphered) {
+      nas_msg = deciphered_msg;
+    } else {
+      // Without it, the registration goes on with the IEs sent in clear only
+      Logger::amf_n1().warn(
+          "Cannot decipher the NAS Message Container of the Registration "
+          "Request, ignoring it");
+      oai::utils::utils::bdestroy_wrapper(&deciphered_msg);
+      is_messagecontainer = false;
+    }
+  }
+
   if (is_messagecontainer) {
     auto registration_request_msg_container =
         std::make_unique<RegistrationRequest>();
@@ -2343,15 +2641,18 @@ bool amf_n1::registration_request_handle(
   }
 
   // Update UE context
-  if (uc != nullptr) {
+  // The SUPI is still empty when the UE registered with a 5G-GUTI this AMF
+  // does not know (identification follows): there is no old context to
+  // inherit PDU sessions from, and nothing to index the UE context by
+  if (uc != nullptr and !nc->supi.empty()) {
     uc->supi = nc->supi;
 
     if (uplink_data_status_opt.has_value() or
         pdu_session_status_opt.has_value()) {
-      // Verify if there's PDU session info in the old context
+      // PDU sessions can only be inherited from the same subscriber
       std::shared_ptr<ue_context> old_uc =
           amf_app_inst->get_ue_context(uc->supi);
-      if (old_uc) {
+      if (old_uc and old_uc != uc) {
         uc->copy_pdu_sessions(old_uc);
       }
     }
@@ -2377,13 +2678,9 @@ bool amf_n1::registration_request_handle(
       Logger::amf_n1().debug("Handling Periodic Registration Update...");
       if (is_messagecontainer)
         return run_periodic_registration_update_procedure(nc, nas_msg, cause);
-      else {
-        uint16_t pdu_session_status = 0x0000;
-        if (pdu_session_status_opt.has_value())
-          pdu_session_status = pdu_session_status_opt.value();
+      else
         return run_periodic_registration_update_procedure(
-            nc, pdu_session_status, cause);
-      }
+            nc, pdu_session_status_opt, cause);
     } break;
 
     case kEmergencyRegistration: {
@@ -2437,6 +2734,21 @@ std::shared_ptr<ue_context> amf_n1::rekey_nas_owner_on_guti_rereg(
     uc_old->set_ngap_ctx(uc_new->get_ngap_ctx());
     new_gnb_id     = uc_new->gnb_id;
     uc_old->gnb_id = uc_new->gnb_id;
+
+    // Store necesary information for handling paging response later
+    uc_old->cgi                   = uc_new->cgi;
+    uc_old->tai                   = uc_new->tai;
+    uc_old->rrc_estb_cause        = uc_new->rrc_estb_cause;
+    uc_old->is_ue_context_request = uc_new->is_ue_context_request;
+
+    Tai_t carried_tai = {};
+    if (uc_new->get_last_known_tai(carried_tai)) {
+      uc_old->set_last_known_tai(carried_tai);
+    }
+    sctp_assoc_id_t carried_assoc_id = 0;
+    if (uc_new->get_last_gnb_assoc_id(carried_assoc_id)) {
+      uc_old->set_last_gnb_assoc_id(carried_assoc_id);
+    }
   }
   uc_old->ran_ue_ngap_id = new_ran_ue_ngap_id;
   uc_old->amf_ue_ngap_id = new_amf_ue_ngap_id;
@@ -2447,13 +2759,83 @@ std::shared_ptr<ue_context> amf_n1::rekey_nas_owner_on_guti_rereg(
   }
 
   // Rebind the <ran,gnb> secondary to the old context and drop the old link.
+  // The old key is only dropped if it still points to this UE: after a gNB
+  // restart it may already belong to another UE.
   amf_app_inst->bind_ran_gnb(new_ran_ue_ngap_id, new_gnb_id, uc_old);
   if (old_ran_ue_ngap_id != new_ran_ue_ngap_id || old_gnb_id != new_gnb_id) {
-    amf_app_inst->unbind_ran_gnb(old_ran_ue_ngap_id, old_gnb_id);
+    amf_app_inst->unbind_ran_gnb(old_ran_ue_ngap_id, old_gnb_id, uc_old);
   }
 
   // Return the old context (now under new_amf_ue_ngap_id)
   return uc_old;
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::retire_stale_ue_contexts(const std::shared_ptr<ue_context>& uc) {
+  if (!uc || uc->supi.empty()) return;
+
+  // linear scan of all UE contexts (once per Security Mode
+  // Complete), add a SUPI multi-index to the store if this shows up in load
+  std::vector<std::shared_ptr<ue_context>> stale;
+  amf_app_inst->for_each_ue_context(
+      [&](const std::shared_ptr<ue_context>& other) {
+        if (other != uc && other->supi == uc->supi) stale.push_back(other);
+      });
+
+  for (const auto& old_uc : stale) {
+    auto old_nc = old_uc->get_nas_ctx();
+    if (old_nc && old_nc != uc->get_nas_ctx()) {
+      itti_inst->timer_remove(old_nc->mobile_reachable_timer);
+      itti_inst->timer_remove(old_nc->implicit_deregistration_timer);
+      nas_timer_manager_.stop_all_procedure_timers(old_nc);
+    }
+
+    // Gather all the UE's PDU sessions on the current context, so that the
+    // registration releases at the SMF those the UE no longer has
+    uc->take_pdu_sessions(old_uc);
+
+    const uint64_t old_amf_ue_ngap_id = old_uc->amf_ue_ngap_id;
+    if (amf_app_inst->find_ue_by_amf_ue_ngap_id(old_amf_ue_ngap_id) == old_uc) {
+      amf_app_inst->remove_ue_context(old_amf_ue_ngap_id);
+    }
+    Logger::amf_n1().info(
+        "Retired stale UE context (amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT
+        ") of SUPI %s, replaced by amf_ue_ngap_id " AMF_UE_NGAP_ID_FMT,
+        old_amf_ue_ngap_id, uc->supi.c_str(), uc->amf_ue_ngap_id);
+  }
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::release_pdu_sessions_inactive_in_ue(
+    const std::shared_ptr<ue_context>& uc,
+    const std::optional<uint16_t>& pdu_session_status_opt,
+    bool initial_registration) {
+  // Without PDU Session Status, only an initial registration says which
+  // sessions the UE has: none
+  if (!uc || (!pdu_session_status_opt.has_value() && !initial_registration))
+    return;
+
+  std::vector<uint8_t> active_in_ue = {};
+  if (pdu_session_status_opt.has_value())
+    get_pdu_session_to_be_activated(
+        pdu_session_status_opt.value(), active_in_ue);
+
+  std::vector<std::shared_ptr<pdu_session_context>> sessions = {};
+  uc->get_pdu_sessions_context(sessions);
+  std::vector<uint8_t> to_release = {};
+  for (const auto& psc : sessions) {
+    if (std::find(
+            active_in_ue.begin(), active_in_ue.end(), psc->pdu_session_id) ==
+        active_in_ue.end())
+      to_release.push_back(psc->pdu_session_id);
+  }
+  if (to_release.empty()) return;
+
+  for (auto pdu_session_id : to_release)
+    Logger::amf_n1().info(
+        "PDU Session ID %d of SUPI %s is not active in the UE, release it",
+        pdu_session_id, uc->supi.c_str());
+  amf_app_inst->trigger_pdu_session_release(uc, to_release);
 }
 
 //------------------------------------------------------------------------------
@@ -2517,13 +2899,16 @@ void amf_n1::set_guti_2_nas_context(
         nc->amf_ue_ngap_id, guti.c_str());
     return;
   }
-  uc->guti = guti;
+  // bind_guti() BEFORE set_guti(): bind_guti() erases the context's previous
+  // GUTI key, so an obsolete GUTI does not stay an alias of this context.
   amf_app_inst->bind_guti(guti, uc);
+  uc->set_guti(guti);
 }
 
 //------------------------------------------------------------------------------
-bool amf_n1::remove_guti_2_nas_context(const std::string& guti) {
-  amf_app_inst->unbind_guti(guti);
+bool amf_n1::remove_guti_2_nas_context(
+    const std::string& guti, const std::shared_ptr<ue_context>& owner) {
+  amf_app_inst->unbind_guti(guti, owner);
   return true;
 }
 
@@ -2571,8 +2956,9 @@ void amf_n1::set_supi_2_nas_context(
 }
 
 //------------------------------------------------------------------------------
-bool amf_n1::remove_supi_2_nas_context(const std::string& imsi) {
-  amf_app_inst->unbind_supi(imsi);
+bool amf_n1::remove_supi_2_nas_context(
+    const std::string& imsi, const std::shared_ptr<ue_context>& owner) {
+  amf_app_inst->unbind_supi(imsi, owner);
   return true;
 }
 
@@ -3478,6 +3864,8 @@ bool amf_n1::authentication_failure_handle(
         Logger::amf_n1().warn(
             "IE Authentication Failure Parameter (AUTS) not received");
       }
+      // Clear previous AUTS
+      oai::utils::utils::bdestroy_wrapper(&nc->auts);
       nc->auts = auts;
       oai::utils::output_wrapper::print_buffer(
           "amf_n1", "Received AUTS", (uint8_t*) bdata(auts), blength(auts));
@@ -3749,6 +4137,10 @@ bool amf_n1::security_mode_complete_handle(
     nc->imeisv = std::make_optional<oai::nas::IMEI_IMEISV_t>(imeisv);
   }
 
+  // The UE is now authenticated: drop the contexts of its previous
+  // registration, otherwise their timers later release its current sessions
+  retire_stale_ue_contexts(uc);
+
   std::optional<uint16_t> uplink_data_status_opt = std::nullopt;
   std::optional<uint16_t> pdu_session_status_opt = std::nullopt;
 
@@ -3865,6 +4257,11 @@ bool amf_n1::security_mode_complete_handle(
   if (pdu_session_status_opt.has_value())
     pdu_session_status = pdu_session_status_opt.value();
 
+  // TS 24.501 §5.5.1.2.4, §5.5.1.3.4
+  release_pdu_sessions_inactive_in_ue(
+      uc, pdu_session_status_opt,
+      nc->registration_type == kInitialRegistration);
+
   // Get the list of PDU sessions to be activated
   std::vector<uint8_t> pdu_session_to_be_activated = {};
   if (uplink_data_status_opt.has_value())
@@ -3900,8 +4297,17 @@ bool amf_n1::security_mode_complete_handle(
 
   // registration_accept->SetT3512Value(0x5, T3512_TIMER_VALUE_MIN);
 
-  uc->guti = guti;
+  // Store the UE Paging Identity, so that a UE which registered with a SUCI is
+  // pageable.
+  uc->set_paging_identity(
+      std::to_string(amf_cfg->guami.amf_set_id),
+      std::to_string(amf_cfg->guami.amf_pointer),
+      amf_conv::tmsi_to_string(tmsi));
+
+  // Store GUTI. bind_guti() BEFORE set_guti(): bind_guti() erases the
+  // context's previous GUTI key.
   amf_app_inst->bind_guti(guti, uc);
+  uc->set_guti(guti);
   nc->guti = std::make_optional<std::string>(guti);
 
   if (!nc->security_ctx.has_value()) {
@@ -4018,12 +4424,8 @@ bool amf_n1::security_mode_complete_handle(
     oai::utils::output_wrapper::print_buffer(
         "amf_n1", "Kamf", kamf, AUTH_VECTOR_LENGTH_OCTETS);
 
-    // For the HO, we do not derive kGNB again
-    // Use the existing one by keeping the CTXT
-    if (nc->is_kgNB_set) std::fill(std::begin(nc->kgNB), std::end(nc->kgNB), 0);
-
-    std::copy(std::begin(kgnb), std::end(kgnb), std::begin(nc->kgNB));
-    nc->is_kgNB_set = true;
+    // Keep the key sent to gNB as the anchor for a subsequent NH chain.
+    nc->set_kgnb(kgnb);
 
     auto itti_msg = std::make_shared<itti_initial_context_setup_request>(
         TASK_AMF_N1, TASK_AMF_N2);
@@ -4504,6 +4906,22 @@ bool amf_n1::nas_message_cipher_protected(
 }
 
 //------------------------------------------------------------------------------
+bool amf_n1::decipher_nas_message_container(
+    nas_secu_ctx& nsc, bstring container, bstring& plain_msg) {
+  if (!nas_message_cipher_protected(
+          nsc, NAS_MESSAGE_UPLINK, container, plain_msg)) {
+    Logger::amf_n1().error("Cannot decipher the NAS Message Container");
+    return false;
+  }
+  // NEA1 output is rounded up to a multiple of 4 octets: drop the padding
+  btrunc(plain_msg, blength(container));
+  oai::utils::output_wrapper::print_buffer(
+      "amf_n1", "Deciphered NAS Message Container", (uint8_t*) bdata(plain_msg),
+      blength(plain_msg));
+  return true;
+}
+
+//------------------------------------------------------------------------------
 bool amf_n1::ue_initiate_de_registration_handle(
     const uint32_t ran_ue_ngap_id, const uint64_t amf_ue_ngap_id, bstring nas,
     uint8_t& cause) {
@@ -4645,6 +5063,7 @@ bool amf_n1::ue_initiate_de_registration_handle(
         itti_msg->pdu_session_id   = session->pdu_session_id;
         itti_msg->promise_id       = promise_id;
         itti_msg->context_location = session->smf_info.context_location;
+        itti_msg->psc              = session;
 
         int ret = itti_inst->send_msg(itti_msg);
         if (0 != ret) {
@@ -4767,6 +5186,12 @@ bool amf_n1::ue_initiate_de_registration_handle(
   // Stop all procedure timers to prevent stale callbacks after deregistration
   nas_timer_manager_.stop_all_procedure_timers(nc);
 
+  stacs.remove_ue_info(nc);
+
+  // Reclame a paging transaction before release the id (if needed)
+  abandon_paging_transaction(
+      uc, "the UE de-registered before the page could be answered");
+
   // Remove NC context
   if (remove_amf_ue_ngap_id_2_nas_context(amf_ue_ngap_id)) {
     Logger::amf_n1().debug(
@@ -4780,7 +5205,7 @@ bool amf_n1::ue_initiate_de_registration_handle(
         amf_ue_ngap_id);
   }
 
-  if (remove_supi_2_nas_context(nc->supi)) {
+  if (remove_supi_2_nas_context(nc->supi, uc)) {
     Logger::amf_n1().debug(
         "Deleted nas_context associated SUPI %s ", nc->supi.c_str());
   } else {
@@ -4788,7 +5213,7 @@ bool amf_n1::ue_initiate_de_registration_handle(
         "Could not delete nas_context associated SUPI %s ", nc->supi.c_str());
   }
 
-  if (remove_guti_2_nas_context(dereg_request->Get5gGuti())) {
+  if (remove_guti_2_nas_context(dereg_request->Get5gGuti(), uc)) {
     Logger::amf_n1().debug(
         "Deleted nas_context associated GUTI %s ",
         dereg_request->Get5gGuti().c_str());
@@ -5095,6 +5520,9 @@ bool amf_n1::run_mobility_registration_update_procedure(
   if (pdu_session_status_opt.has_value())
     pdu_session_status = pdu_session_status_opt.value();
 
+  // TS 24.501 §5.5.1.3.4
+  release_pdu_sessions_inactive_in_ue(uc, pdu_session_status_opt, false);
+
   std::vector<uint8_t> pdu_session_to_be_activated = {};
   if (uplink_data_status_opt.has_value())
     get_pdu_session_to_be_activated(
@@ -5210,6 +5638,7 @@ bool amf_n1::run_mobility_registration_update_procedure(
 
     Authentication_5gaka::derive_kgnb(
         ulcount, KAccessType3gppAccess, kamf, kgnb);
+    nc->set_kgnb(kgnb);
     oai::utils::output_wrapper::print_buffer(
         "amf_n1", "Kamf", kamf, AUTH_VECTOR_LENGTH_OCTETS);
 
@@ -5260,6 +5689,10 @@ bool amf_n1::run_periodic_registration_update_procedure(
     return false;
   }
 
+  // The UE is reachable again: without this it is implicitly deregistered
+  // ~2 x 58 min later (TS 24.501 5.3.7).
+  stop_mobile_reachable_timers(nc);
+
   uint16_t pdu_session_status = 0x0000;
   if (pdu_session_status_opt.has_value())
     pdu_session_status = pdu_session_status_opt.value();
@@ -5279,6 +5712,9 @@ bool amf_n1::run_periodic_registration_update_procedure(
   reg_accept->Set5gGuti(
       amf_cfg->guami.mcc, amf_cfg->guami.mnc, amf_cfg->guami.region_id,
       amf_cfg->guami.amf_set_id, amf_cfg->guami.amf_pointer, uc->tmsi);
+
+  // TS 24.501 §5.5.1.3.4
+  release_pdu_sessions_inactive_in_ue(uc, pdu_session_status_opt, false);
 
   if (pdu_session_status_opt.has_value()) {
     reg_accept->SetPduSessionStatus(pdu_session_status);
@@ -5347,6 +5783,10 @@ bool amf_n1::run_periodic_registration_update_procedure(
     return false;
   }
 
+  // The UE is reachable again: without this it is implicitly deregistered
+  // ~2 x 58 min later (TS 24.501 5.3.7).
+  stop_mobile_reachable_timers(nc);
+
   nas_procedure_manager_.start_specific_procedure(
       *nc, nas_procedure_type_e::REGISTRATION_PERIODIC);
 
@@ -5377,6 +5817,10 @@ bool amf_n1::run_periodic_registration_update_procedure(
   reg_accept->Set5gGuti(
       amf_cfg->guami.mcc, amf_cfg->guami.mnc, amf_cfg->guami.region_id,
       amf_cfg->guami.amf_set_id, amf_cfg->guami.amf_pointer, uc->tmsi);
+
+  // TS 24.501 §5.5.1.3.4
+  release_pdu_sessions_inactive_in_ue(
+      uc, registration_request->GetPduSessionStatus(), false);
 
   uint16_t pdu_session_status = 0x0000;
   registration_request->GetPduSessionStatus(pdu_session_status);
@@ -6222,6 +6666,12 @@ void amf_n1::mobile_reachable_timer_timeout(
 
   std::shared_ptr<nas_context> nc = {};
   if (!get_nas_ctx_by_amf_ue_id(amf_ue_ngap_id, nc)) return;
+  // A stopped timer whose expiry was already queued: the UE came back
+  if (timer_id != nc->mobile_reachable_timer) {
+    Logger::amf_n1().debug(
+        "Ignoring stale Mobile Reachable Timer (tid %d)", timer_id);
+    return;
+  }
 
   set_mobile_reachable_timer_timeout(nc, true);
 
@@ -6257,6 +6707,12 @@ void amf_n1::implicit_deregistration_timer_timeout(
 
   std::shared_ptr<nas_context> nc = {};
   if (!get_nas_ctx_by_amf_ue_id(amf_ue_ngap_id, nc)) return;
+  // A stopped timer whose expiry was already queued: the UE came back
+  if (timer_id != nc->implicit_deregistration_timer) {
+    Logger::amf_n1().debug(
+        "Ignoring stale Implicit Deregistration Timer (tid %d)", timer_id);
+    return;
+  }
 
   // Implicitly de-register UE
   // TODO (4.2.2.3.3 Network-initiated Deregistration @3GPP TS 23.502V16.0.0):
@@ -6265,8 +6721,8 @@ void amf_n1::implicit_deregistration_timer_timeout(
   // Access Type) to the UE
 
   // Send PDU Session Release SM Context Request to SMF for each PDU Session
-  std::shared_ptr<ue_context> uc =
-      amf_app_inst->get_ue_context(nc->amf_ue_ngap_id);
+  // of the context this timer was started for
+  std::shared_ptr<ue_context> uc = amf_app_inst->get_ue_context(amf_ue_ngap_id);
 
   if (uc == nullptr) return;
 
@@ -6293,6 +6749,7 @@ void amf_n1::implicit_deregistration_timer_timeout(
     itti_msg->pdu_session_id   = session->pdu_session_id;
     itti_msg->promise_id       = promise_id;
     itti_msg->context_location = session->smf_info.context_location;
+    itti_msg->psc              = session;
 
     int ret = itti_inst->send_msg(itti_msg);
     if (0 != ret) {
@@ -6366,6 +6823,8 @@ void amf_n1::implicit_deregistration_timer_timeout(
       nc->supi.c_str());
   event_sub.ue_connectivity_state(nc->supi, CM_IDLE);
 
+  stacs.remove_ue_info(nc);
+
   // Finally, remove the UE context: this completes the
   // CM-IDLE -> mobile-reachable timer -> implicit de-registration ->
   // context-removal lifecycle (TS 24.501 §5.3.7). This runs only AFTER the
@@ -6395,6 +6854,15 @@ void amf_n1::set_mobile_reachable_timer(
     std::shared_ptr<nas_context>& nc, const timer_id_t& t) {
   std::unique_lock lock(m_nas_context);
   nc->mobile_reachable_timer = t;
+}
+
+//------------------------------------------------------------------------------
+void amf_n1::stop_mobile_reachable_timers(std::shared_ptr<nas_context>& nc) {
+  itti_inst->timer_remove(nc->mobile_reachable_timer);
+  itti_inst->timer_remove(nc->implicit_deregistration_timer);
+  set_mobile_reachable_timer(nc, ITTI_INVALID_TIMER_ID);
+  set_implicit_deregistration_timer(nc, ITTI_INVALID_TIMER_ID);
+  set_mobile_reachable_timer_timeout(nc, false);  // paging works again
 }
 
 //------------------------------------------------------------------------------

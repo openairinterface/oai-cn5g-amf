@@ -80,6 +80,12 @@ nfs:
       port: 8080
       api_version: v1
       interface_name: eth0
+  lmf:
+    host: oai-lmf
+    sbi:
+      port: 8080
+      api_version: v1
+      interface_name: eth0
 
 
 #### Common for UDR and AMF
@@ -104,6 +110,7 @@ amf:
                                  # UE Context in SMF Data Retrieval, AMF Registration for 3GPP Access
     enable_smf_selection: yes
     enable_pcf: yes
+    enable_lmf: yes
   relative_capacity: 30
   statistics_timer_interval: 20  #in seconds
   emergency_support: false
