@@ -234,7 +234,9 @@ void amf_n2_task(void* args_p) {
           if (!msg_ptr->handover_req) return;
           amf_n2_inst->send_handover_preparation_failure(
               msg_ptr->handover_req->getAmfUeNgapId(),
-              msg_ptr->handover_req->getRanUeNgapId(), msg_ptr->assoc_id);
+              msg_ptr->handover_req->getRanUeNgapId(), msg_ptr->assoc_id,
+              msg_ptr->stream, Ngap_Cause_PR_radioNetwork,
+              Ngap_CauseRadioNetwork_unspecified);
         }
       } break;
 
@@ -2889,24 +2891,30 @@ void amf_n2::handle_itti_message(
 //------------------------------------------------------------------------------
 void amf_n2::send_handover_preparation_failure(
     const uint64_t amf_ue_ngap_id, const uint32_t ran_ue_ngap_id,
-    const sctp_assoc_id_t& gnb_assoc_id) {
+    const sctp_assoc_id_t& gnb_assoc_id, const sctp_stream_id_t& stream,
+    const Ngap_Cause_PR& cause_present, long cause_value,
+    const std::optional<CriticalityDiagnostics>& criticality_diagnostics) {
   // Create HandoverPreparationFailure message to be sent to target gNB
   auto ho_preparation_failure_msg =
       std::make_unique<HandoverPreparationFailure>();
   ho_preparation_failure_msg->setAmfUeNgapId(amf_ue_ngap_id);
   ho_preparation_failure_msg->setRanUeNgapId(ran_ue_ngap_id);
-  ho_preparation_failure_msg->setCause(Ngap_Cause_PR_NOTHING);
+  ho_preparation_failure_msg->setCause(cause_present, cause_value);
+  if (criticality_diagnostics.has_value()) {
+    ho_preparation_failure_msg->setCriticalityDiagnostics(
+        criticality_diagnostics.value());
+  }
 
   uint8_t buffer[BUFFER_SIZE_1024];
   int encoded_size =
       ho_preparation_failure_msg->Encode(buffer, BUFFER_SIZE_1024);
-  if ((encoded_size < 0) || (encoded_size > BUFFER_SIZE_1024)) {
+  if ((encoded_size < 1) || (encoded_size > BUFFER_SIZE_1024)) {
     Logger::amf_n2().error("Encoding failed or buffer too small");
     return;
   }
   bstring b = blk2bstr(buffer, encoded_size);
 
-  sctp_s_38412.sctp_send_msg(gnb_assoc_id, 0, &b);
+  sctp_s_38412.sctp_send_msg(gnb_assoc_id, stream, &b);
   oai::utils::utils::bdestroy_wrapper(&b);
 }
 
@@ -2916,7 +2924,8 @@ void amf_n2::send_ng_error_indication(
     const std::optional<long> amf_ue_ngap_id,
     const std::optional<uint32_t> ran_ue_ngap_id,
     const Ngap_Cause_PR& cause_present, long cause_value,
-    const std::optional<FiveGSTmsi>& tmsi) {
+    const std::optional<FiveGSTmsi>& tmsi,
+    const std::optional<CriticalityDiagnostics>& criticality_diagnostics) {
   auto error_indication_msg = std::make_unique<ErrorIndication>();
 
   if (amf_ue_ngap_id.has_value())
@@ -2924,6 +2933,10 @@ void amf_n2::send_ng_error_indication(
   if (ran_ue_ngap_id.has_value())
     error_indication_msg->setRanUeNgapId(ran_ue_ngap_id.value());
   error_indication_msg->setCause(cause_present, cause_value);
+  if (criticality_diagnostics.has_value()) {
+    error_indication_msg->setCriticalityDiagnostics(
+        criticality_diagnostics.value());
+  }
   if (tmsi.has_value()) {
     error_indication_msg->setFiveGSTmsi(tmsi.value());
   }
@@ -2931,7 +2944,7 @@ void amf_n2::send_ng_error_indication(
   uint8_t buffer[BUFFER_SIZE_1024];
   int encoded_size = error_indication_msg->Encode(buffer, BUFFER_SIZE_1024);
 
-  if ((encoded_size < 0) || (encoded_size > BUFFER_SIZE_1024)) {
+  if ((encoded_size < 1) || (encoded_size > BUFFER_SIZE_1024)) {
     Logger::amf_n2().error("Encoding failed or buffer too small");
     return;
   }
@@ -2941,6 +2954,67 @@ void amf_n2::send_ng_error_indication(
   bstring b = blk2bstr(buffer, encoded_size);
   sctp_s_38412.sctp_send_msg(assoc_id, stream, &b);
   oai::utils::utils::bdestroy_wrapper(&b);
+}
+
+//------------------------------------------------------------------------------
+void amf_n2::execute_ngap_reaction(
+    const sctp_assoc_id_t& assoc_id, const sctp_stream_id_t& stream,
+    const NgapPduInfo& info, const ReactionDecision& decision,
+    const std::vector<NotComprehendedIe>& ies) {
+  switch (decision.reaction) {
+    case Reaction::kErrorIndication: {
+      send_ng_error_indication(
+          assoc_id, stream, info.amf_ue_ngap_id, info.ran_ue_ngap_id,
+          Ngap_Cause_PR_protocol, decision.cause, std::nullopt,
+          buildCriticalityDiagnostics(info, ies));
+    } break;
+
+    case Reaction::kNgSetupFailure: {
+      // Cause only: send_ng_setup_failure() always adds Time To Wait
+      NgSetupFailureMsg ng_setup_failure = {};
+      ng_setup_failure.setCauseProtocol(decision.cause);
+      std::vector<uint8_t> buffer(BUFFER_SIZE_1024, 0);
+      int encoded = ng_setup_failure.Encode(buffer.data(), BUFFER_SIZE_1024);
+      if (encoded < 1) {
+        Logger::amf_n2().error("Encode NG Setup Failure message error!");
+        return;
+      }
+      bstring b = blk2bstr(buffer.data(), encoded);
+      sctp_s_38412.sctp_send_msg(assoc_id, stream, &b);
+      oai::utils::utils::bdestroy_wrapper(&b);
+    } break;
+
+    case Reaction::kHandoverPreparationFailure: {
+      // decideNotComprehendedIes() asks for it only with both UE NGAP IDs
+      if (!info.amf_ue_ngap_id.has_value() ||
+          !info.ran_ue_ngap_id.has_value()) {
+        Logger::amf_n2().error(
+            "Missing UE NGAP ID, cannot send Handover Preparation Failure");
+        return;
+      }
+      send_handover_preparation_failure(
+          info.amf_ue_ngap_id.value(), info.ran_ue_ngap_id.value(), assoc_id,
+          stream, Ngap_Cause_PR_protocol, decision.cause,
+          buildCriticalityDiagnostics(info, ies));
+    } break;
+
+    case Reaction::kIgnore: {
+      Logger::amf_n2().warn(
+          "Ignoring not comprehended NGAP procedure (procedure code %ld)",
+          info.procedure_code);
+    } break;
+
+    case Reaction::kLocalErrorHandling: {
+      Logger::amf_n2().warn(
+          "Local error handling for NGAP procedure code %ld, no message sent "
+          "(TS 38.413 clause 10)",
+          info.procedure_code);
+    } break;
+
+    case Reaction::kNone:
+    default:
+      break;
+  }
 }
 
 //------------------------------------------------------------------------------

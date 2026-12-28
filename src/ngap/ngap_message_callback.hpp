@@ -18,6 +18,7 @@
 #include "amf_app.hpp"
 #include "amf_conversions.hpp"
 #include "amf_n1.hpp"
+#include "amf_n2.hpp"
 #include "itti_msg_n2.hpp"
 #include "itti_msg_sbi.hpp"
 #include "logger.hpp"
@@ -40,6 +41,7 @@ using namespace amf_application;
 extern itti_mw* itti_inst;
 extern amf_n1* amf_n1_inst;
 extern amf_app* amf_app_inst;
+extern amf_n2* amf_n2_inst;
 
 typedef int (*ngap_message_decoded_callback)(
     const sctp_assoc_id_t assoc_id, const sctp_stream_id_t stream,
@@ -51,6 +53,23 @@ constexpr uint8_t NGAP_PROCEDURE_CODE_MAX_VALUE = 66;
 constexpr uint8_t NGAP_PRESENT_MAX_VALUE        = 3;
 
 //------------------------------------------------------------------------------
+// Decodes the PDU into msg and answers the IEs decode() did not comprehend
+// (TS 38.413 clause 10). Returns what decode() returned.
+inline bool ngap_decode_checked(
+    oai::ngap::NgapMessage& msg, struct Ngap_NGAP_PDU* pdu,
+    const sctp_assoc_id_t assoc_id, const sctp_stream_id_t stream) {
+  // Read the PDU before decode() takes it
+  const auto info = oai::ngap::inspectPdu(pdu);
+  const bool ok   = msg.decode(pdu);
+  const auto& ies = msg.getNotComprehendedIes();
+  if (!ies.empty() && amf_n2_inst)
+    amf_n2_inst->execute_ngap_reaction(
+        assoc_id, stream, info, oai::ngap::decideNotComprehendedIes(info, ies),
+        ies);
+  return ok;
+}
+
+//------------------------------------------------------------------------------
 int ngap_amf_handle_ng_setup_request(
     const sctp_assoc_id_t assoc_id, const sctp_stream_id_t stream,
     struct Ngap_NGAP_PDU* message_p) {
@@ -59,7 +78,7 @@ int ngap_amf_handle_ng_setup_request(
       assoc_id);
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto ng_setup_req = std::make_shared<NgSetupRequestMsg>();
-  if (!ng_setup_req->decode(message_p)) {
+  if (!ngap_decode_checked(*ng_setup_req, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding NGSetupRequest message error");
     return RETURNerror;
   }
@@ -110,7 +129,7 @@ int ngap_amf_handle_initial_ue_message(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto init_ue_msg = std::make_shared<InitialUeMessageMsg>();
-  if (!init_ue_msg->decode(message_p)) {
+  if (!ngap_decode_checked(*init_ue_msg, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding InitialUEMessage error");
     return RETURNerror;
   }
@@ -139,7 +158,8 @@ int ngap_amf_handle_uplink_nas_transport(
       "Sending ITTI Uplink NAS Transport message to TASK_AMF_N2");
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto uplink_nas_transport = std::make_shared<UplinkNasTransportMsg>();
-  if (!uplink_nas_transport->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *uplink_nas_transport, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding UplinkNasTransport message error");
     return RETURNerror;
   }
@@ -178,7 +198,8 @@ int ngap_amf_handle_initial_context_setup_response(
 
   auto init_cxt_setup_response =
       std::make_unique<InitialContextSetupResponseMsg>();
-  if (!init_cxt_setup_response->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *init_cxt_setup_response, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding InitialContextSetupResponse message error");
     return RETURNerror;
   }
@@ -239,7 +260,8 @@ int ngap_amf_handle_ue_radio_cap_indication(
 
   auto ue_radio_capability_ind =
       std::make_shared<UeRadioCapabilityInfoIndicationMsg>();
-  if (!ue_radio_capability_ind->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *ue_radio_capability_ind, message_p, assoc_id, stream)) {
     Logger::ngap().error(
         "Decoding UE Radio Capability Indication message error");
     return RETURNerror;
@@ -268,7 +290,7 @@ int ngap_amf_handle_ue_context_release_request(
   Logger::ngap().debug(
       "Sending ITTI UE Context Release Request to TASK_AMF_N2");
   auto ue_ctx_rel_req = std::make_shared<UeContextReleaseRequestMsg>();
-  if (!ue_ctx_rel_req->decode(message_p)) {
+  if (!ngap_decode_checked(*ue_ctx_rel_req, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding UEContextReleaseRequest message error");
     return RETURNerror;
   }
@@ -307,7 +329,7 @@ int ngap_amf_handle_ue_context_release_complete(
       "Sending ITTI UE Context Release Complete to TASK_AMF_N2");
 
   auto ue_cxt_rel_complete = std::make_shared<UEContextReleaseCompleteMsg>();
-  if (!ue_cxt_rel_complete->decode(message_p)) {
+  if (!ngap_decode_checked(*ue_cxt_rel_complete, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding UEContextReleaseComplete message error");
     return RETURNerror;
   }
@@ -347,7 +369,9 @@ int ngap_amf_handle_pdu_session_resource_release_response(
 
   auto pdu_session_resource_release_response =
       std::make_unique<PduSessionResourceReleaseResponseMsg>();
-  if (!pdu_session_resource_release_response->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *pdu_session_resource_release_response, message_p, assoc_id,
+          stream)) {
     Logger::ngap().error(
         "Decoding PduSessionResourceReleaseResponseMsg message error");
     return RETURNerror;
@@ -417,7 +441,8 @@ int ngap_amf_handle_pdu_session_resource_setup_response(
 
   auto pdu_session_resource_setup_resp =
       std::make_unique<PduSessionResourceSetupResponseMsg>();
-  if (!pdu_session_resource_setup_resp->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *pdu_session_resource_setup_resp, message_p, assoc_id, stream)) {
     Logger::ngap().error(
         "Decoding PduSessionResourceSetupResponseMsg message error");
     return RETURNerror;
@@ -514,7 +539,7 @@ int ngap_amf_handle_pdu_session_resource_modify_response(
   // does not know — UserLocationInformation, FailedToModifyList and
   // CriticalityDiagnostics are all optional but commonly sent by real gNBs —
   // so the response is dropped even for the QoS flows the RAN applied.
-  if (!response_msg->decode(message_p)) {
+  if (!ngap_decode_checked(*response_msg, message_p, assoc_id, stream)) {
     Logger::ngap().error(
         "Decoding PduSessionResourceModifyResponseMsg message error");
     return RETURNerror;
@@ -570,7 +595,8 @@ int ngap_amf_handle_error_indication(
 
   auto error_indication_msg = std::make_unique<ErrorIndication>();
 
-  if (!error_indication_msg->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *error_indication_msg, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding Error Indication message error");
     return RETURNerror;
   }
@@ -739,7 +765,7 @@ int handover_preparation(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto handover_required = std::make_shared<HandoverRequiredMsg>();
-  if (!handover_required->decode(message_p)) {
+  if (!ngap_decode_checked(*handover_required, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding HandoverRequired message error");
     return RETURNerror;
   }
@@ -787,7 +813,7 @@ int handover_notification(
   Logger::ngap().debug("Sending ITTI Handover Notification to TASK_AMF_N2");
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto handover_notify = std::make_shared<HandoverNotifyMsg>();
-  if (!handover_notify->decode(message_p)) {
+  if (!ngap_decode_checked(*handover_notify, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding HandoverNotify message error");
     return RETURNerror;
   }
@@ -819,7 +845,8 @@ int handover_request(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto handover_request_ack = std::make_shared<HandoverRequestAck>();
-  if (!handover_request_ack->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *handover_request_ack, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding Handover Request Acknowledge message error");
     return RETURNerror;
   }
@@ -848,7 +875,8 @@ int handover_request_ack(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto handover_request_ack = std::make_shared<HandoverRequestAck>();
-  if (!handover_request_ack->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *handover_request_ack, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding Handover Request Acknowledge message error");
     return RETURNerror;
   }
@@ -930,7 +958,7 @@ int ng_reset(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto ng_reset = std::make_shared<NgResetMsg>();
-  if (!ng_reset->decode(message_p)) {
+  if (!ngap_decode_checked(*ng_reset, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding NGReset message error");
     return RETURNerror;
   }
@@ -1241,7 +1269,7 @@ int uplink_non_ue_associated_nrppa_transport(
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
 
   UplinkNonUeAssociatedNrppaTransportMsg nrppa_msg = {};
-  if (!nrppa_msg.decode(message_p)) {
+  if (!ngap_decode_checked(nrppa_msg, message_p, assoc_id, stream)) {
     Logger::ngap().error(
         "Decoding UplinkNonUEAssociatedNRPPaTransportMsg message error");
     return RETURNerror;
@@ -1288,7 +1316,8 @@ int uplink_ran_status_transfer(
 
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, message_p);
   auto uplink_ran_status_transfer = std::make_shared<UplinkRanStatusTransfer>();
-  if (!uplink_ran_status_transfer->decode(message_p)) {
+  if (!ngap_decode_checked(
+          *uplink_ran_status_transfer, message_p, assoc_id, stream)) {
     Logger::ngap().error("Decoding Uplink RAN Status Transfer message error");
     return RETURNerror;
   }
@@ -1320,7 +1349,7 @@ int uplink_ue_associated_nrppa_transport(
 
   UplinkUeAssociatedNrppaTransportMsg nrppa_msg = {};
 
-  if (!nrppa_msg.decode(message_p)) {
+  if (!ngap_decode_checked(nrppa_msg, message_p, assoc_id, stream)) {
     Logger::ngap().error(
         "Decoding UplinkUeAssociatedNrppaTransportMsg message error");
     return RETURNerror;

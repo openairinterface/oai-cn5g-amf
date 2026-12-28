@@ -15,6 +15,7 @@
 #include "ngap_app.hpp"
 #include "ue_context.hpp"
 #include "ue_ngap_context.hpp"
+#include "ngap_criticality.hpp"
 #include "Struct.hpp"
 #include "NgapIeType_anyOf.h"
 #include "N2InformationNotification.h"
@@ -241,11 +242,19 @@ class amf_n2 : public oai::ngap::ngap_app {
    * @param [const uint64_t] amf_ue_ngap_id: AMF UE NGAP ID
    * @param [const uint32_t] ran_ue_ngap_id: RAN UE NGAP ID
    * @param [const sctp_assoc_id_t&] gnb_assoc_id: gNB Association ID
+   * @param [const sctp_stream_id_t&] stream: Stream ID
+   * @param [const Ngap_Cause_PR&] cause_present: Ngap_Cause_PR selector
+   * @param [long] cause_value: cause value within the selected group
+   * @param [const std::optional<CriticalityDiagnostics>&]
+   * criticality_diagnostics: Criticality Diagnostics
    * @return void
    */
   void send_handover_preparation_failure(
       const uint64_t amf_ue_ngap_id, const uint32_t ran_ue_ngap_id,
-      const sctp_assoc_id_t& gnb_assoc_id);
+      const sctp_assoc_id_t& gnb_assoc_id, const sctp_stream_id_t& stream,
+      const Ngap_Cause_PR& cause_present, long cause_value,
+      const std::optional<oai::ngap::CriticalityDiagnostics>&
+          criticality_diagnostics = std::nullopt);
 
   /*
    * Build and send an NGAP Error Indication (TS 38.413 §8.7.5 / §10)
@@ -259,6 +268,8 @@ class amf_n2 : public oai::ngap::ngap_app {
    * @param [const Ngap_Cause_PR&] cause_present: Ngap_Cause_PR selector
    * @param [long] cause_value: cause value within the selected group
    *  @param [const std::optional<FiveGSTmsi>&] tmsi: TMSI
+   * @param [const std::optional<CriticalityDiagnostics>&]
+   * criticality_diagnostics: Criticality Diagnostics
    * @return void
    */
   void send_ng_error_indication(
@@ -266,7 +277,27 @@ class amf_n2 : public oai::ngap::ngap_app {
       const std::optional<long> amf_ue_ngap_id,
       const std::optional<uint32_t> ran_ue_ngap_id,
       const Ngap_Cause_PR& cause_present, long cause_value,
-      const std::optional<FiveGSTmsi>& tmsi = std::nullopt);
+      const std::optional<FiveGSTmsi>& tmsi = std::nullopt,
+      const std::optional<oai::ngap::CriticalityDiagnostics>&
+          criticality_diagnostics = std::nullopt);
+
+  /*
+   * Carry out a reaction of TS 38.413 clause 10 to a not comprehended
+   * procedure or IE: Error Indication, NG Setup Failure, Handover Preparation
+   * Failure, or a log line
+   * @param [const sctp_assoc_id_t&] assoc_id: gNB Association ID
+   * @param [const sctp_stream_id_t&] stream: Stream ID
+   * @param [const NgapPduInfo&] info: what inspectPdu() read from the PDU
+   * @param [const ReactionDecision&] decision: the reaction and its cause
+   * @param [const std::vector<NotComprehendedIe>&] ies: the not comprehended
+   * IEs (empty for a procedure-level reaction)
+   * @return void
+   */
+  void execute_ngap_reaction(
+      const sctp_assoc_id_t& assoc_id, const sctp_stream_id_t& stream,
+      const oai::ngap::NgapPduInfo& info,
+      const oai::ngap::ReactionDecision& decision,
+      const std::vector<oai::ngap::NotComprehendedIe>& ies);
 
   /*
    * Send NG Setup Failure

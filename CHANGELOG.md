@@ -4,10 +4,14 @@
 
 ## Pre-release
 
+* Features
+  - Update the NGAP ASN.1 library to 3GPP TS 38.413 v18.11.0 (Rel-18)
 * Fixes
   - Decode the PDU Session Resource Modify Response of the gNB (RAN UE NGAP ID criticality, unknown optional IEs)
   - Encode NAS IEs to their declared length (ENCODE_U8/U16/U32 macros)
   - Answer 400 to an N1N2MessageTransfer with a missing or empty N1/N2 part
+  - Handle not comprehended NGAP procedures and IEs per TS 38.413 clause 10 (ignore, Error Indication with Criticality Diagnostics and UE NGAP IDs, NG Setup Failure, Handover Preparation Failure)
+  - Send a valid Handover Preparation Failure (the cause was never set)
 
 ## v2.2.1 -- April 2026
 

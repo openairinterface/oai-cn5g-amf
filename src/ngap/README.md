@@ -1,11 +1,7 @@
-## How to generate libngap files 
-- Step 1: Install ASN1C from this repo: https://github.com/mouse07410/asn1c
-- Step 2: Extract ASN1-related information from the 3GPP TS 38.413 (just copy the message and information element (with ASN.1) from TS 38.413 and put in e.g., ts38.413.asn1)
-- Step 3: Generate NGAP source files with the following commands:
+## NGAP library
 
-```
-$ cd oai-cn5g-amf/src/ngap
-$ export ASN1C_PREFIX=Ngap_
-$ asn1c ASN1C_PREFIX=Ngap_ -pdu=all -fcompound-names -fno-include-deps -findirect-choice  -no-gen-example -gen-APER -gen-UPER -no-gen-JER -no-gen-BER  -D libngap ./asn_r17/*.asn1
+The AMF uses the NGAP library of oai-cn5g-common-src (submodule `src/common-src`). Its C code is generated with asn1c from
+3GPP TS 38.413 v18.11.0 (Rel-18); nothing is generated in this repository.
 
-```
+The ASN.1 sources, the asn1c version and command, the post-processing steps and the receiver behaviour for not comprehended
+procedures and IEs (TS 38.413 clause 10) are described in `src/common-src/ngap/README.md`.

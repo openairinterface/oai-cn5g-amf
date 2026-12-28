@@ -69,10 +69,15 @@ void ngap_app::handle_receive(
         "Decode NGAP message failed, code %d, consumed %zu bits, payload %d "
         "bytes",
         dec_ret.code, dec_ret.consumed, blength(payload));
-    if (amf_n2_inst)
+    if (peekProcedureCode((const uint8_t*) bdata(payload), blength(payload)) ==
+        Ngap_ProcedureCode_id_ErrorIndication) {
+      // TS 38.413 10.5: never answer an ERROR INDICATION
+      Logger::ngap().warn("Undecodable Error Indication, dropping");
+    } else if (amf_n2_inst) {
       amf_n2_inst->send_ng_error_indication(
           assoc_id, stream, std::nullopt, std::nullopt, Ngap_Cause_PR_protocol,
           Ngap_CauseProtocol_transfer_syntax_error);
+    }
     ASN_STRUCT_FREE(asn_DEF_Ngap_NGAP_PDU, ngap_msg_pdu);
     return;
   }
@@ -114,39 +119,33 @@ void ngap_app::handle_receive(
     return;
   }
 
-  if (procedure_code > (NGAP_PROCEDURE_CODE_MAX_VALUE - 1)) {
-    Logger::ngap().error(
-        "Invalid procedure code %ld, dropping message", procedure_code);
-    if (amf_n2_inst)
-      amf_n2_inst->send_ng_error_indication(
-          assoc_id, stream, std::nullopt, std::nullopt, Ngap_Cause_PR_protocol,
-          Ngap_CauseProtocol_abstract_syntax_error_reject);
-    ASN_STRUCT_FREE(asn_DEF_Ngap_NGAP_PDU, ngap_msg_pdu);
-    return;
-  }
+  // Procedure code, received criticality and UE NGAP IDs (TS 38.413 clause 10)
+  const NgapPduInfo info = inspectPdu(ngap_msg_pdu);
 
   Logger::ngap().debug(
       "Decoded NGAP message, procedure code %ld, present %d", procedure_code,
       ngap_msg_pdu->present);
   ngap_utils::print_asn_msg(&asn_DEF_Ngap_NGAP_PDU, ngap_msg_pdu);
 
-  // If no handler available
-  if (messages_callback[procedure_code][ngap_msg_pdu->present - 1] == nullptr) {
-    // Unknown / unsupported procedure -> Error Indication, then drop.
+  ngap_message_decoded_callback handler = nullptr;
+  if (procedure_code < NGAP_PROCEDURE_CODE_MAX_VALUE)
+    handler = messages_callback[procedure_code][ngap_msg_pdu->present - 1];
+
+  const ReactionDecision decision = decideProcedure(info, handler != nullptr);
+  if (decision.reaction != Reaction::kNone) {
+    // Unknown / unsupported procedure: ignore, Error Indication or local
+    // error handling, then drop
     Logger::ngap().error(
         "No handler available for procedure code %ld and present %d",
         procedure_code, ngap_msg_pdu->present);
     if (amf_n2_inst)
-      amf_n2_inst->send_ng_error_indication(
-          assoc_id, stream, std::nullopt, std::nullopt, Ngap_Cause_PR_protocol,
-          Ngap_CauseProtocol_abstract_syntax_error_reject);
+      amf_n2_inst->execute_ngap_reaction(assoc_id, stream, info, decision, {});
     ASN_STRUCT_FREE(asn_DEF_Ngap_NGAP_PDU, ngap_msg_pdu);
     return;
   }
 
   // Handle the message
-  (*messages_callback[procedure_code][ngap_msg_pdu->present - 1])(
-      assoc_id, stream, ngap_msg_pdu);
+  (*handler)(assoc_id, stream, ngap_msg_pdu);
   // Typically, NGAP PDU will be freed in the handler, so do not free it here to
   // avoid double free
 }
