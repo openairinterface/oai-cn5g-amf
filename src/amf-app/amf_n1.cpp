@@ -5152,8 +5152,6 @@ bool amf_n1::ue_initiate_de_registration_handle(
     bstring b = blk2bstr(buffer, encoded_size);
     itti_send_dl_nas_buffer_to_task_n2(b, ran_ue_ngap_id, amf_ue_ngap_id);
     oai::utils::utils::bdestroy_wrapper(&b);
-    // sleep 200ms
-    usleep(200000);
   }
 
   // Update NAS state machine/procedure manager
