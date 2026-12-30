@@ -2003,6 +2003,16 @@ bool amf_sbi::send_http_request(
           psc->smf_info.uri_root.c_str());
     }
 
+    // 204 No Content: successful update without content (TS 29.502 5.2.2.3.1)
+    if (http_response.body.empty()) {
+      if (promise_id > 0) {
+        nlohmann::json result                = {};
+        result[kSbiResponseHttpResponseCode] = http_response.status_code;
+        amf_app_inst->trigger_process_response(promise_id, result);
+      }
+      return true;
+    }
+
     try {
       response_data = nlohmann::json::parse(json_data_response);
     } catch (nlohmann::json::exception& e) {
